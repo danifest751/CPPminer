@@ -35,14 +35,13 @@ not been run on such hardware. Devices without XMX keep gemmstone.
 
 | `CP_INTEL_GEMM` | Behaviour |
 |---|---|
-| `auto` (default) | ESIMD when `kernels/libcp_esimd.so` (Linux) or `kernels/cp_esimd.dll` (Windows) loads and the GPU has XMX; otherwise gemmstone |
+| `auto` (default) | ESIMD when `kernels/libcp_esimd.so` (Linux) or `kernels/cp_esimd.dll` (Windows) loads, the GPU has XMX, and `CP_ONEDNN_CONST64=0`; otherwise gemmstone |
 | `esimd` | Require ESIMD; fail initialization otherwise |
 | `gemmstone` | Never load the library |
 
-ESIMD needs layout TN (the default) and the non-fused jackpot (the default).
-The backend banner shows `ESIMD XMX scan (dpasw es=8, 512x64 work-group tile,
-in-kernel jackpot)` when it is active. If the library loads but its kernel
-cannot be built on the installed driver, the backend keeps gemmstone.
+ESIMD needs layout TN, GPU matrix prep, and the standalone gemmstone jackpot
+setting. It uses signed operands, so `CP_INTEL_GEMM=esimd` selects the zero-B
+matrix prep. The backend banner reports the execution size and work-group tile.
 
 ### Building on Linux
 

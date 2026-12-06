@@ -5,6 +5,7 @@
 #include "cp_util.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #if defined(CP_ENABLE_CPU) && CP_ENABLE_CPU
@@ -13,6 +14,7 @@
 #if defined(CP_ENABLE_CUDA) && CP_ENABLE_CUDA
 #include "cp_cuda_worker.h"
 #include "cp_gpu.h"
+#include "cp_qpow_cuda_worker.h"
 #endif
 #if defined(CP_ENABLE_OPENCL) && CP_ENABLE_OPENCL
 #include "cp_opencl_worker.h"
@@ -24,6 +26,12 @@
 #if defined(CP_ENABLE_WGPU) && CP_ENABLE_WGPU
 #include "cp_wgpu_worker.h"
 #include "cp_pearl_wgpu_worker.h"
+#endif
+#if defined(CP_ENABLE_HEXAGON) && CP_ENABLE_HEXAGON
+#include "cp_pearl_hexagon_worker.h"
+#endif
+#if defined(CP_ENABLE_INTEL_NPU) && CP_ENABLE_INTEL_NPU
+#include "cp_pearl_npu_worker.h"
 #endif
 
 static CpBackendId g_backend = CP_BACKEND_NONE;
@@ -85,6 +93,24 @@ extern "C" int cp_worker_has_wgpu(void)
 #endif
 }
 
+extern "C" int cp_worker_has_hexagon(void)
+{
+#if defined(CP_ENABLE_HEXAGON) && CP_ENABLE_HEXAGON
+    return 1;
+#else
+    return 0;
+#endif
+}
+
+extern "C" int cp_worker_has_intel_npu(void)
+{
+#if defined(CP_ENABLE_INTEL_NPU) && CP_ENABLE_INTEL_NPU
+    return 1;
+#else
+    return 0;
+#endif
+}
+
 static CpBackendId default_backend(void)
 {
 #if defined(CP_ENABLE_CUDA) && CP_ENABLE_CUDA
@@ -97,6 +123,10 @@ static CpBackendId default_backend(void)
     return CP_BACKEND_OPENCL;
 #elif defined(CP_ENABLE_WGPU) && CP_ENABLE_WGPU
     return CP_BACKEND_WGPU;
+#elif defined(CP_ENABLE_HEXAGON) && CP_ENABLE_HEXAGON
+    return CP_BACKEND_HEXAGON;
+#elif defined(CP_ENABLE_INTEL_NPU) && CP_ENABLE_INTEL_NPU
+    return CP_BACKEND_INTEL_NPU;
 #else
     return CP_BACKEND_NONE;
 #endif
@@ -131,6 +161,16 @@ extern "C" int cp_worker_select(CpBackendId id)
         g_backend = CP_BACKEND_WGPU;
         return 0;
 #endif
+#if defined(CP_ENABLE_HEXAGON) && CP_ENABLE_HEXAGON
+    case CP_BACKEND_HEXAGON:
+        g_backend = CP_BACKEND_HEXAGON;
+        return 0;
+#endif
+#if defined(CP_ENABLE_INTEL_NPU) && CP_ENABLE_INTEL_NPU
+    case CP_BACKEND_INTEL_NPU:
+        g_backend = CP_BACKEND_INTEL_NPU;
+        return 0;
+#endif
     default:
         fprintf(stderr, "[worker] backend %d not built into this binary\n", (int)id);
         return -1;
@@ -152,6 +192,8 @@ extern "C" const char* cp_worker_backend_name(void)
     case CP_BACKEND_OPENCL: return "opencl";
     case CP_BACKEND_ONEDNN: return "onednn";
     case CP_BACKEND_WGPU: return "wgpu";
+    case CP_BACKEND_HEXAGON: return "hexagon";
+    case CP_BACKEND_INTEL_NPU: return "intel_npu";
     default: return "none";
     }
 }
@@ -190,6 +232,17 @@ extern "C" void cp_worker_init(int* devices, int ndev)
             cp_wgpu_worker_init(devices, ndev);
         return;
 #endif
+#if defined(CP_ENABLE_HEXAGON) && CP_ENABLE_HEXAGON
+    case CP_BACKEND_HEXAGON:
+        (void)devices; (void)ndev;
+        cp_pearl_hexagon_worker_init();
+        return;
+#endif
+#if defined(CP_ENABLE_INTEL_NPU) && CP_ENABLE_INTEL_NPU
+    case CP_BACKEND_INTEL_NPU:
+        cp_pearl_npu_worker_init(devices, ndev);
+        return;
+#endif
     default:
         fprintf(stderr, "[worker] no backend available\n");
         break;
@@ -199,6 +252,12 @@ extern "C" void cp_worker_init(int* devices, int ndev)
 extern "C" int cp_worker_is_ready(void)
 {
     switch(cp_worker_backend_id()){
+#if defined(CP_ENABLE_OPENCL) && CP_ENABLE_OPENCL
+    case CP_BACKEND_OPENCL:
+        /* No device (driver crashed or missing) or another miner holds it: exit
+         * instead of staying on the pool and failing every job. */
+        return cp_opencl_worker_is_ready();
+#endif
 #if defined(CP_ENABLE_ONEDNN) && CP_ENABLE_ONEDNN
     case CP_BACKEND_ONEDNN:
         return cp_onednn_worker_is_ready();
@@ -208,6 +267,14 @@ extern "C" int cp_worker_is_ready(void)
         if(g_algo == 0)
             return cp_pearl_wgpu_worker_is_ready();
         return cp_wgpu_worker_is_ready();
+#endif
+#if defined(CP_ENABLE_HEXAGON) && CP_ENABLE_HEXAGON
+    case CP_BACKEND_HEXAGON:
+        return cp_pearl_hexagon_worker_is_ready();
+#endif
+#if defined(CP_ENABLE_INTEL_NPU) && CP_ENABLE_INTEL_NPU
+    case CP_BACKEND_INTEL_NPU:
+        return cp_pearl_npu_worker_is_ready();
 #endif
     default:
         return 1;
@@ -279,12 +346,12 @@ extern "C" void cp_worker_set_ocl_dot_policy(int policy)
 #endif
 }
 
-extern "C" void cp_worker_set_ocl_cpm_int(int on)
+extern "C" void cp_worker_set_ocl_cpm_type(int type)
 {
 #if defined(CP_ENABLE_OPENCL) && CP_ENABLE_OPENCL
-    cp_opencl_worker_set_cpm_int(on);
+    cp_opencl_worker_set_cpm_type(type);
 #else
-    (void)on;
+    (void)type;
 #endif
 }
 
@@ -292,6 +359,15 @@ extern "C" void cp_worker_set_ocl_lds(int on)
 {
 #if defined(CP_ENABLE_OPENCL) && CP_ENABLE_OPENCL
     cp_opencl_worker_set_use_lds(on);
+#else
+    (void)on;
+#endif
+}
+
+extern "C" void cp_worker_set_ocl_double_buff(int on)
+{
+#if defined(CP_ENABLE_OPENCL) && CP_ENABLE_OPENCL
+    cp_opencl_worker_set_double_buffer(on);
 #else
     (void)on;
 #endif
@@ -323,6 +399,54 @@ extern "C" void cp_worker_set_wgpu_macro(int macro_m, int macro_n)
 #else
     (void)macro_m;
     (void)macro_n;
+#endif
+}
+
+extern "C" void cp_worker_set_hexagon_launch(int row_macros, int col_macros)
+{
+#if defined(CP_ENABLE_HEXAGON) && CP_ENABLE_HEXAGON
+    cp_pearl_hexagon_worker_set_launch(row_macros, col_macros);
+#else
+    (void)row_macros;
+    (void)col_macros;
+#endif
+}
+
+extern "C" void cp_worker_set_intel_npu_launch(int row_macros, int col_macros)
+{
+#if defined(CP_ENABLE_INTEL_NPU) && CP_ENABLE_INTEL_NPU
+    cp_pearl_npu_worker_set_launch(row_macros, col_macros);
+#else
+    (void)row_macros;
+    (void)col_macros;
+#endif
+}
+
+extern "C" void cp_worker_intel_npu_launch_shape(int* rows, int* cols)
+{
+#if defined(CP_ENABLE_INTEL_NPU) && CP_ENABLE_INTEL_NPU
+    cp_pearl_npu_worker_launch_shape(rows, cols);
+#else
+    *rows = 0;
+    *cols = 0;
+#endif
+}
+
+extern "C" void cp_worker_set_intel_npu_fused_jackpot(int on)
+{
+#if defined(CP_ENABLE_INTEL_NPU) && CP_ENABLE_INTEL_NPU
+    cp_pearl_npu_worker_set_fused_jackpot(on);
+#else
+    (void)on;
+#endif
+}
+
+extern "C" void cp_worker_set_hexagon_fused_jackpot(int on)
+{
+#if defined(CP_ENABLE_HEXAGON) && CP_ENABLE_HEXAGON
+    cp_pearl_hexagon_worker_set_fused_jackpot(on);
+#else
+    (void)on;
 #endif
 }
 
@@ -358,6 +482,14 @@ extern "C" int cp_worker_list_devices(void)
             return cp_pearl_wgpu_worker_list_devices();
         return cp_wgpu_worker_list_devices();
 #endif
+#if defined(CP_ENABLE_HEXAGON) && CP_ENABLE_HEXAGON
+    case CP_BACKEND_HEXAGON:
+        return cp_pearl_hexagon_worker_list_devices();
+#endif
+#if defined(CP_ENABLE_INTEL_NPU) && CP_ENABLE_INTEL_NPU
+    case CP_BACKEND_INTEL_NPU:
+        return cp_pearl_npu_worker_list_devices();
+#endif
     case CP_BACKEND_CPU:
         printf("[cpu] host CPU backend (no device list)\n");
         return 0;
@@ -390,6 +522,12 @@ extern "C" void cp_worker_shutdown(void)
             cp_wgpu_worker_shutdown();
         break;
 #endif
+#if defined(CP_ENABLE_HEXAGON) && CP_ENABLE_HEXAGON
+    case CP_BACKEND_HEXAGON: cp_pearl_hexagon_worker_shutdown(); break;
+#endif
+#if defined(CP_ENABLE_INTEL_NPU) && CP_ENABLE_INTEL_NPU
+    case CP_BACKEND_INTEL_NPU: cp_pearl_npu_worker_shutdown(); break;
+#endif
     default: break;
     }
 }
@@ -399,14 +537,36 @@ extern "C" void cp_worker_apply_backend_defaults(void)
     const int layout = cp_worker_default_tile_layout();
     const int contiguous =
         (layout == CP_TILE_LAYOUT_CONTIGUOUS || layout == CP_TILE_LAYOUT_CONTIGUOUS_8x8 ||
-         layout == CP_TILE_LAYOUT_CONTIGUOUS_4x8 || layout == CP_TILE_LAYOUT_CONTIGUOUS_16x16);
+         layout == CP_TILE_LAYOUT_CONTIGUOUS_4x8 || layout == CP_TILE_LAYOUT_CONTIGUOUS_16x16 ||
+         layout == CP_TILE_LAYOUT_CONTIGUOUS_4x64);
     pearl_set_contiguous_tiles(contiguous);
+#if defined(CP_ENABLE_CPU) && CP_ENABLE_CPU
+    if(cp_worker_backend_id() == CP_BACKEND_CPU) {
+        /* 16x16 hash tile: two 8x16 micro tiles, or four 16x4 quarters (Case33GemmXor). */
+        cp_pp_set_hash_tile(16, 16);
+        pearl_set_contiguous_tile_shape(16, 16);
+    }
+#endif
 #if defined(CP_ENABLE_WGPU) && CP_ENABLE_WGPU
     if(cp_worker_backend_id() == CP_BACKEND_WGPU && g_algo == 0) {
         /* Match the fused kernel's hash tile: jackpot scale, MAC accounting, proof layout. */
         cp_pp_set_hash_tile(cp_pearl_wgpu_worker_hash_tile_mr(), cp_pearl_wgpu_worker_hash_tile_w());
         pearl_set_contiguous_tile_shape(cp_pearl_wgpu_worker_hash_tile_mr(),
                                         cp_pearl_wgpu_worker_hash_tile_w());
+    }
+#endif
+#if defined(CP_ENABLE_HEXAGON) && CP_ENABLE_HEXAGON
+    if(cp_worker_backend_id() == CP_BACKEND_HEXAGON) {
+        /* 4x64 hash tile: half of the 4x128 HVX register tile. */
+        cp_pp_set_hash_tile(4, 64);
+        pearl_set_contiguous_tile_shape(4, 64);
+    }
+#endif
+#if defined(CP_ENABLE_INTEL_NPU) && CP_ENABLE_INTEL_NPU
+    if(cp_worker_backend_id() == CP_BACKEND_INTEL_NPU) {
+        /* 16x16 hash tile: the TileXorAcc kernel's tile (cp_npu::kTileRows x kTileCols). */
+        cp_pp_set_hash_tile(16, 16);
+        pearl_set_contiguous_tile_shape(16, 16);
     }
 #endif
 #if defined(CP_ENABLE_CUDA) && CP_ENABLE_CUDA
@@ -422,7 +582,8 @@ extern "C" int cp_worker_uses_contiguous_tiles(void)
 {
     const int layout = cp_worker_default_tile_layout();
     return layout == CP_TILE_LAYOUT_CONTIGUOUS || layout == CP_TILE_LAYOUT_CONTIGUOUS_8x8 ||
-           layout == CP_TILE_LAYOUT_CONTIGUOUS_4x8 || layout == CP_TILE_LAYOUT_CONTIGUOUS_16x16;
+           layout == CP_TILE_LAYOUT_CONTIGUOUS_4x8 || layout == CP_TILE_LAYOUT_CONTIGUOUS_16x16 ||
+           layout == CP_TILE_LAYOUT_CONTIGUOUS_4x64;
 }
 
 extern "C" void cp_worker_set_period_gemm(int on)
@@ -438,13 +599,17 @@ extern "C" void cp_worker_set_period_gemm(int on)
 extern "C" void cp_worker_set_period_batch(int batch)
 {
 #if defined(CP_ENABLE_CUDA) && CP_ENABLE_CUDA
-    if(cp_worker_backend_id() == CP_BACKEND_CUDA)
-        cp_cuda_worker_set_period_batch(batch);
+    if(cp_worker_backend_id() == CP_BACKEND_CUDA){
+        if(g_algo == 1)
+            cp_qpow_cuda_worker_set_batch_size((uint32_t)(batch < 0 ? 0 : batch));
+        else
+            cp_cuda_worker_set_period_batch(batch);
+    }
 #endif
 #if defined(CP_ENABLE_OPENCL) && CP_ENABLE_OPENCL
     if(cp_worker_backend_id() == CP_BACKEND_OPENCL){
         if(g_algo == 1)
-            cp_qpow_opencl_worker_set_batch_size((uint32_t)(batch < 1 ? 1 : batch));
+            cp_qpow_opencl_worker_set_batch_size((uint32_t)(batch < 0 ? 0 : batch));
         else
             cp_opencl_worker_set_macro_batch(batch);
     }
@@ -486,7 +651,7 @@ extern "C" void cp_worker_set_col_period_batch(int batch)
 #if defined(CP_ENABLE_OPENCL) && CP_ENABLE_OPENCL
     if(cp_worker_backend_id() == CP_BACKEND_OPENCL){
         if(g_algo == 1)
-            cp_qpow_opencl_worker_set_batch_size((uint32_t)(batch < 1 ? 1 : batch));
+            cp_qpow_opencl_worker_set_batch_size((uint32_t)(batch < 0 ? 0 : batch));
         else
             cp_opencl_worker_set_macro_batch(batch);
     }
@@ -561,13 +726,34 @@ extern "C" int cp_worker_prefers_host_matrices(void)
 
 extern "C" int cp_worker_writes_host_signal_a(void)
 {
-    if(cp_worker_backend_id() == CP_BACKEND_CPU)
+    if(cp_worker_backend_id() == CP_BACKEND_CPU || cp_worker_backend_id() == CP_BACKEND_HEXAGON ||
+       cp_worker_backend_id() == CP_BACKEND_INTEL_NPU)
         return 1;
 #if defined(CP_ENABLE_ONEDNN) && CP_ENABLE_ONEDNN
     if(cp_worker_backend_id() == CP_BACKEND_ONEDNN)
         return !cp_onednn_worker_gpu_prep_ready();
 #endif
     return 0;
+}
+
+extern "C" int8_t* cp_worker_alloc_host_signal_a(size_t bytes)
+{
+#if defined(CP_ENABLE_HEXAGON) && CP_ENABLE_HEXAGON
+    if(cp_worker_backend_id() == CP_BACKEND_HEXAGON)
+        return cp_pearl_hexagon_worker_alloc_signal_a(bytes);
+#endif
+    return (int8_t*)calloc(1, bytes);
+}
+
+extern "C" void cp_worker_free_host_signal_a(int8_t* p)
+{
+#if defined(CP_ENABLE_HEXAGON) && CP_ENABLE_HEXAGON
+    if(cp_worker_backend_id() == CP_BACKEND_HEXAGON){
+        cp_pearl_hexagon_worker_free_signal_a(p);
+        return;
+    }
+#endif
+    free(p);
 }
 
 extern "C" int cp_worker_worker_handles_matrix_prep(void)
@@ -591,6 +777,14 @@ extern "C" int cp_worker_worker_handles_matrix_prep(void)
 #if defined(CP_ENABLE_WGPU) && CP_ENABLE_WGPU
     if(cp_worker_backend_id() == CP_BACKEND_WGPU && g_algo == 0)
         return cp_pearl_wgpu_worker_handles_matrix_prep();
+#endif
+#if defined(CP_ENABLE_HEXAGON) && CP_ENABLE_HEXAGON
+    if(cp_worker_backend_id() == CP_BACKEND_HEXAGON)
+        return 1;
+#endif
+#if defined(CP_ENABLE_INTEL_NPU) && CP_ENABLE_INTEL_NPU
+    if(cp_worker_backend_id() == CP_BACKEND_INTEL_NPU)
+        return 1;
 #endif
     return 0;
 }
@@ -618,25 +812,43 @@ extern "C" void cp_worker_begin_job(const uint8_t job_key[32], int m, int n,
     if(cp_worker_backend_id() == CP_BACKEND_WGPU && g_algo == 0)
         cp_pearl_wgpu_worker_begin_job(job_key, m, n, cert_version);
 #endif
+#if defined(CP_ENABLE_HEXAGON) && CP_ENABLE_HEXAGON
+    if(cp_worker_backend_id() == CP_BACKEND_HEXAGON)
+        cp_pearl_hexagon_worker_begin_job(job_key, m, n, cert_version);
+#endif
+#if defined(CP_ENABLE_INTEL_NPU) && CP_ENABLE_INTEL_NPU
+    if(cp_worker_backend_id() == CP_BACKEND_INTEL_NPU)
+        cp_pearl_npu_worker_begin_job(job_key, m, n, cert_version);
+#endif
     (void)job_key;
     (void)m;
     (void)n;
     (void)cert_version;
 }
 
+extern "C" int cp_contiguous_tile_layout_for_shape(int mr, int w)
+{
+    if(mr == 4 && w == 8) return CP_TILE_LAYOUT_CONTIGUOUS_4x8;
+    if(mr == 4 && w == 64) return CP_TILE_LAYOUT_CONTIGUOUS_4x64;
+    if(mr == 8 && w == 8) return CP_TILE_LAYOUT_CONTIGUOUS_8x8;
+    if(mr == 8 && w == 16) return CP_TILE_LAYOUT_CONTIGUOUS;
+    if(mr == 16 && w == 16) return CP_TILE_LAYOUT_CONTIGUOUS_16x16;
+    return -1;
+}
+
 extern "C" int cp_worker_default_tile_layout(void)
 {
     if(cp_worker_backend_id() == CP_BACKEND_CPU)
-        return CP_TILE_LAYOUT_CONTIGUOUS;
+        return CP_TILE_LAYOUT_CONTIGUOUS_16x16;
+    if(cp_worker_backend_id() == CP_BACKEND_HEXAGON)
+        return CP_TILE_LAYOUT_CONTIGUOUS_4x64;
+    if(cp_worker_backend_id() == CP_BACKEND_INTEL_NPU)
+        return CP_TILE_LAYOUT_CONTIGUOUS_16x16;
 #if defined(CP_ENABLE_ONEDNN) && CP_ENABLE_ONEDNN
     if(cp_worker_backend_id() == CP_BACKEND_ONEDNN) {
-        if(cp_onednn_hash_tile_mr() == 16 && cp_onednn_hash_tile_w() == 16)
-            return CP_TILE_LAYOUT_CONTIGUOUS_16x16;
-        if(cp_onednn_hash_tile_mr() == 4 && cp_onednn_hash_tile_w() == 8)
-            return CP_TILE_LAYOUT_CONTIGUOUS_4x8;
-        if(cp_onednn_hash_tile_w() == 8)
-            return CP_TILE_LAYOUT_CONTIGUOUS_8x8;
-        return CP_TILE_LAYOUT_CONTIGUOUS;
+        /* The kernel selection only accepts provable hash tiles (cp_onednn_worker.cpp). */
+        const int layout = cp_contiguous_tile_layout_for_shape(cp_onednn_hash_tile_mr(), cp_onednn_hash_tile_w());
+        return layout >= 0 ? layout : CP_TILE_LAYOUT_CONTIGUOUS;
     }
 #endif
 #if defined(CP_ENABLE_OPENCL) && CP_ENABLE_OPENCL
@@ -716,6 +928,20 @@ extern "C" int cp_worker_mine_attempt(
         fprintf(stderr, "[worker] mine_attempt: quantus wgpu uses qpow path\n");
         return -1;
 #endif
+#if defined(CP_ENABLE_HEXAGON) && CP_ENABLE_HEXAGON
+    case CP_BACKEND_HEXAGON:
+        return cp_pearl_hexagon_worker_mine_attempt(
+            ab_seed, ab_seed_len, job_key, pool_tgt, m, n, cpu_matrices,
+            h_A_noisy, h_B_noisy, a_key, h_A_sig, h_Bt_sig,
+            out_t_rows, out_t_cols, out_tiles_scanned);
+#endif
+#if defined(CP_ENABLE_INTEL_NPU) && CP_ENABLE_INTEL_NPU
+    case CP_BACKEND_INTEL_NPU:
+        return cp_pearl_npu_worker_mine_attempt(
+            ab_seed, ab_seed_len, job_key, pool_tgt, m, n, cpu_matrices,
+            h_A_noisy, h_B_noisy, a_key, h_A_sig, h_Bt_sig,
+            out_t_rows, out_t_cols, out_tiles_scanned);
+#endif
     default:
         fprintf(stderr, "[worker] mine_attempt: no backend\n");
         return -1;
@@ -730,6 +956,18 @@ extern "C" int cp_worker_fetch_share_signals(int8_t* h_A_sig, int8_t* h_Bt_sig)
         (void)h_A_sig;
         (void)h_Bt_sig;
         return 0; /* already on host */
+#endif
+#if defined(CP_ENABLE_HEXAGON) && CP_ENABLE_HEXAGON
+    case CP_BACKEND_HEXAGON:
+        (void)h_A_sig;
+        (void)h_Bt_sig;
+        return 0; /* signal A is written on the host */
+#endif
+#if defined(CP_ENABLE_INTEL_NPU) && CP_ENABLE_INTEL_NPU
+    case CP_BACKEND_INTEL_NPU:
+        (void)h_A_sig;
+        (void)h_Bt_sig;
+        return 0; /* signal A is written on the host */
 #endif
 #if defined(CP_ENABLE_CUDA) && CP_ENABLE_CUDA
     case CP_BACKEND_CUDA:
@@ -778,13 +1016,26 @@ extern "C" int cp_worker_supports_share_witness(void)
     return 0;
 }
 
+extern "C" int cp_worker_proof_rows(int m)
+{
+#if defined(CP_ENABLE_OPENCL) && CP_ENABLE_OPENCL
+    if(cp_worker_backend_id() == CP_BACKEND_OPENCL)
+        return cp_opencl_worker_proof_rows(m);
+#endif
+#if defined(CP_ENABLE_ONEDNN) && CP_ENABLE_ONEDNN
+    if(cp_worker_backend_id() == CP_BACKEND_ONEDNN)
+        return cp_onednn_worker_proof_rows(m);
+#endif
+    return m;
+}
+
 extern "C" int cp_worker_needs_host_bt(void)
 {
-    /* The CPU, OpenCL, oneDNN and wgpu workers build noisy B from the zero-B seed and never
-     * write signal B^T, even with --cpu-gen. */
+    /* The CPU, OpenCL, oneDNN, wgpu, Hexagon and Intel NPU workers build noisy B from the zero-B seed
+     * and never write signal B^T, even with --cpu-gen. */
     const int backend = cp_worker_backend_id();
     if(backend == CP_BACKEND_CPU || backend == CP_BACKEND_OPENCL || backend == CP_BACKEND_ONEDNN ||
-       backend == CP_BACKEND_WGPU)
+       backend == CP_BACKEND_WGPU || backend == CP_BACKEND_HEXAGON || backend == CP_BACKEND_INTEL_NPU)
         return 0;
     return !cp_worker_supports_share_witness();
 }
