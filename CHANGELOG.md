@@ -1,6 +1,72 @@
 # Changelog
 
-## v0.5 (tentative)
+## v1.1
+### Fix & Enhancements
+- Improved OneDNN and OpenCL efficiency
+- CPU: interleave XOR with dot product instructions
+- CPU: use 16x4 register tile to reduce B broadcast overhead and eliminate register spilling
+- CPU: use 16x16 hash tiles to reduce blake overhead
+
+### Pearl OneDNN
+- Use constant, unsigned matrix, remove 512MiB A buffer and reduce power
+- Cleaner code structure, use a fork of onednn instead of keeping patches
+- Tiled A packing for higher GEMM throughput
+- Lower XOR overhead on Xe2
+- Taller boustrophedon walk slices on Arc GPUs to reduce power (Xe2 switches from the Hilbert walk)
+- Unified 65536^2 GEMM launches on Arc GPUs (Xe2 used 32768^2)
+- Keep two GEMM launches in flight
+- Queue the first panel after the matrix preparation instead of waiting for it
+
+## v1.0
+### New features
+- OneDNN backend now supports Xe-HPG and Xe2 GPU with XMX cores with optimized performance
+- Experimental Hexagon backend
+- Experimental Intel NPU backend
+- (5 features below thanks to @danifest751)
+- AVX512-VNNI and AVX512 CPU kernel (`--simd avx512vnni`, `--simd avx512` auto-selected)
+- ARM i8mm kernel
+- Quantus CUDA backend
+- Kryptex Pearl stratum gzip protocol v2
+- HTTP API for HiveOS
+
+
+### Fix & Enhancements
+- Light random A matrix generation on GPU and CPU, only fill one random row and hash incrementally
+- OpenCL: `int` accumulates straight into the int32 tile instead of a separate panel, lower register pressure and overhead
+- Fix Pearl wgpu hang on AMD Metal
+- Reduce repetitive log output
+- Refactored lengthy main.cpp
+- (7 improvements below thanks to @danifest751)
+- NEON DotProd and basic NEON kernel rewrite, reducing instruction count
+- OpenCL: mad24 mode for AMD GCN GPU: `--ocl-cpm-type auto|float|int|mad24` (auto keeps it on AMD GCN gfx6-8)
+- OpenCL: 2 launches in flight, reducing GPU idle time
+- OpenCL: Faster noisy matrix preparation
+- Improve pool connection robustness
+- Quantus OpenCL kernel rewrite, improved performance
+- Reject illegal CLI options
+
+
+### Pearl OneDNN
+- Rewrite gemmstone strategy selection logic to pick the best kernel
+- Reduce XOR overhead by overlapping XOR with dpas
+- Reduce XOR overhead with bfn 3-way XOR instruction on Xe-HPG, Xe-LPG, and Xe2
+- In-register/SLM 16 XOR slot folding, reducing global memory writeout
+- SIMD fused jackpot kernel on ARC GPU, beating a separate jackpot kernel, which is memory bound
+- Prepack A and B to reduce data reordering in GEMM
+- Layout parameter is deprecated, use optimal packed layout
+- --ocl-throttle low to reduce CPU busy wait with cl_khr_throttle_hints (may cause intel GPU stall sometimes due to buggy intel driver, off by default)
+
+### Pearl Hexagon
+- Int8 acceleration with HVX instructions
+- DSP self-guided loop, negligible kernel launch overhead
+- Ahead of time B noise+prepack, per row-batch A noise+prepack, all on DSP
+
+### Pearl Intel NPU
+- Patched NPU compiler to expose int32 accumulator
+- Custom XOR kernel on the SHAVE vector cores, thanks to the npunlock project
+- Almost fully overlapped DPU (matrix engine) and SHAVE work
+
+## v0.5
 ### New features
 - Experimental OneDNN (gemmstone+nGEN) backend for intel GPU
 - Wgpu backend
@@ -10,14 +76,14 @@
 ### Fixes & Enhancements
 - Reduce host memory usage (All backends)
 - Fix OpenCL dot product extension on intel GPU
-- Shrink OpenCL macro size to 64x64 in 4x8 tile mode, prevent too many work items per work group 
-- MinGW and MSYS2 support (thanks to @danifest751)
-- Fix Cuda compilation on Linux (thanks to @danifest751)
-- Fix OpenCL compilation on Adreno GPU (thanks to @danifest751)
-- Pearl CPU: scan macro blocks scheduled one at a time, better B reuse and better core utilization on hetrogeneous CPU (thanks to @danifest751)
-- Added `--threads N` option and unpin main thread from CPU 0 (thanks to @danifest751)
-- Fix difficulty calculation for mock (thanks to @danifest751)
-
+- Shrink OpenCL macro size to 64x64 in 4x8 tile mode, prevent too many work items per work group
+- (6 fixes below thanks to @danifest751)
+- MinGW and MSYS2 support
+- Fix CUDA compilation on Linux
+- Fix OpenCL compilation on Adreno GPU
+- Pearl CPU: scan macro blocks scheduled one at a time, better B cache reuse and better core utilization on hetrogeneous CPU
+- Added `--threads N` option and unpin main thread from CPU 0
+- Fix difficulty calculation for mock test
 
 ### Pearl wgpu
 - vec4<u32> A/B panel loads in the GEMM shader
@@ -47,7 +113,6 @@
 - Dynamic openmp schedule for CPUs with big and small cores.
 - Lightweight random matrix generation on CPU, only sparsely fill matrix elements (one random write per column).
 - Zero-B on cuda worker (reduce VRAM usage, 2GiB -> 1.5 GiB).
-
 
 ## v0.3
 - Switch to cert V3 to align with the salted seed hardfork. Old cert V2 shares are no longer accepted by the network.

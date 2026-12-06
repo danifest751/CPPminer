@@ -14,13 +14,14 @@ extern int g_cutlass_fused;
 extern int g_m_active;
 extern int g_n_active;
 extern char g_workdir[MAX_PATH];
-extern char g_python_exe[512];
-extern char g_host_bridge[512];
 extern int8_t* h_Ap_global;
 extern int8_t* h_BpT_global;
 extern char wallet_global[256];
 extern char worker_global[64];
 extern char agent_global[64];
+/* mining.authorize "password" (--pool-pass). Kryptex reads a custom share
+ * difficulty from it ("d=2097152"); default "x". */
+extern char pool_pass_global[128];
 extern int g_dry_run;
 extern int g_plain_verify;
 extern int g_mock;

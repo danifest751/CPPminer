@@ -36,7 +36,10 @@ static void check_proof(const uint8_t header[76], int m, int n, int row, int col
     require(cp_proof_verify(header, 76, (uint8_t*)proof.data(), strlen(proof.data()),
                            target_be, 3, err, sizeof(err)) == 0, err);
     // Mixing a different device's root must be rejected by the real Rust builder.
-    a.root = g_attempts[0].root;
+    uint8_t other_root[32];
+    CU_CHECK(cudaSetDevice(g_gpus[0].dev));
+    CU_CHECK(cudaMemcpy(other_root, g_gpus[0].d_a_root, sizeof(other_root), cudaMemcpyDeviceToHost));
+    a.root = other_root;
     require(cp_proof_build_witness(header, 76, config, 52, &a, &b, m, n, K_DIM,
                 R_RANK, row, col, layout, reference.data(), reference.size(),
                 err, sizeof(err)) != 0, "cross-device root mix must fail");
@@ -85,13 +88,14 @@ int main(int argc, char** argv)
                         nullptr, nullptr, nullptr, nullptr, nullptr, &row, &col, &tiles) == 0,
                     "independent no-hit scan");
             require(tiles == expected * 2, "two independent scans counted");
-            require(memcmp(g_attempts[0].root, g_attempts[1].root, 32) != 0,
-                    "distinct A commitments on every attempt and job");
+            uint8_t roots[2][32];
             uint8_t keys[2][32];
             for(int i = 0; i < 2; i++){
                 CU_CHECK(cudaSetDevice(g_gpus[i].dev));
+                CU_CHECK(cudaMemcpy(roots[i], g_gpus[i].d_a_root, 32, cudaMemcpyDeviceToHost));
                 CU_CHECK(cudaMemcpy(keys[i], g_gpus[i].d_a_key8, 32, cudaMemcpyDeviceToHost));
             }
+            require(memcmp(roots[0], roots[1], 32) != 0, "distinct A commitments on every attempt and job");
             require(memcmp(keys[0], keys[1], 32) != 0, "distinct jackpot keys");
         }
         // A real jackpot on GPU1 with no GPU0 hit. Scan one CTA per device; repeat
@@ -102,10 +106,9 @@ int main(int argc, char** argv)
         for(int trial = 0; trial < 64 && !second_hit; trial++){
             for(int i = 0; i < 2; i++){
                 GpuCtx* g = &g_gpus[i];
-                uint8_t device_key[32];
-                require(gpu_prepare_attempt_a(g, cp_gpu_fresh_rng_seed(), key,
-                        1024, 1024, device_key) == 0, "fresh real-hit trial");
-                CU_CHECK(cudaMemcpy(g->d_a_key8, device_key, 32, cudaMemcpyHostToDevice));
+                const uint64_t seed = 1 + (2 * trial + i) + job * 128;
+                require(gpu_prepare_attempt_a(g, seed, key, 1024, 1024) == 0,
+                        "prepare reproducible jackpot trial");
                 CU_CHECK(cudaMemset(g->d_found, 0, sizeof(int)));
             }
             const int found = gpu_scan_device(nullptr, small_target, 128, fused ? 128 : 256,

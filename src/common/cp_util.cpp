@@ -3,13 +3,15 @@
 #include "cp_state.h"
 #include "cp_platform.h"
 
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #ifndef _WIN32
-#include <sys/time.h>
+#include <errno.h>
+#include <time.h>
 #include <unistd.h>
 #else
 #include <bcrypt.h>
@@ -25,9 +27,10 @@ double cp_now_sec(void)
     QueryPerformanceCounter(&t);
     return (double)t.QuadPart / (double)freq.QuadPart;
 #else
-    struct timeval tv;
-    gettimeofday(&tv, NULL);
-    return (double)tv.tv_sec + (double)tv.tv_usec * 1e-6;
+    /* Monotonic: deadlines and hash rates must not jump with NTP or manual clock changes. */
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
 #endif
 }
 
@@ -109,98 +112,6 @@ void cp_init_workdir(void)
             strncpy(g_workdir, ".", sizeof(g_workdir) - 1);
     }
 #endif
-}
-
-static void cp_resolve_python(void)
-{
-    const char* env_py = getenv("CP_PYTHON");
-    if(!env_py || !env_py[0]) env_py = getenv("PEARL_PYTHON");
-    if(env_py && env_py[0]){
-        strncpy(g_python_exe, env_py, sizeof(g_python_exe) - 1);
-        g_python_exe[sizeof(g_python_exe) - 1] = 0;
-    }
-
-#ifdef _WIN32
-    if(!cp_file_exists(g_python_exe)){
-        char found[MAX_PATH];
-        if(SearchPathA(NULL, "python.exe", NULL, MAX_PATH, found, NULL)){
-            strncpy(g_python_exe, found, sizeof(g_python_exe) - 1);
-            g_python_exe[sizeof(g_python_exe) - 1] = 0;
-        }
-    }
-#endif
-
-    cp_path_abs(g_python_exe, sizeof(g_python_exe));
-    cp_path_to_posix(g_python_exe);
-
-    if(!cp_file_exists(g_python_exe)){
-        fprintf(stderr,
-            "[plain] python not found: %s\n"
-            "  Set CP_PYTHON (or PEARL_PYTHON) or pass --python\n",
-            g_python_exe);
-    }
-}
-
-static int cp_run_cmd(char* cmdline)
-{
-    printf("[host] %s\n", cmdline); fflush(stdout);
-#ifdef _WIN32
-    STARTUPINFOA si;
-    PROCESS_INFORMATION pi;
-    ZeroMemory(&si, sizeof(si));
-    si.cb = sizeof(si);
-    ZeroMemory(&pi, sizeof(pi));
-    if(!CreateProcessA(NULL, cmdline, NULL, NULL, FALSE, 0, NULL, g_workdir, &si, &pi)){
-        fprintf(stderr, "[host] CreateProcess failed (err=%lu)\n", (unsigned long)GetLastError());
-        return -1;
-    }
-    WaitForSingleObject(pi.hProcess, INFINITE);
-    DWORD ec = 1;
-    GetExitCodeProcess(pi.hProcess, &ec);
-    CloseHandle(pi.hProcess);
-    CloseHandle(pi.hThread);
-    return (int)ec;
-#else
-    return system(cmdline);
-#endif
-}
-
-int cp_run_python(const char* subcmd)
-{
-    char cmd[8192];
-    snprintf(cmd, sizeof(cmd), "\"%s\" \"%s\" %s", g_python_exe, g_host_bridge, subcmd);
-    return cp_run_cmd(cmd);
-}
-
-void cp_resolve_paths(int argc, char** argv)
-{
-    if(!cp_file_exists(g_host_bridge)){
-        char alt[768];
-        snprintf(alt, sizeof(alt), "%s/scripts/plain_proof_host.py", g_workdir);
-        if(cp_file_exists(alt)){
-            strncpy(g_host_bridge, alt, sizeof(g_host_bridge) - 1);
-            g_host_bridge[sizeof(g_host_bridge) - 1] = 0;
-        } else {
-            snprintf(alt, sizeof(alt), "scripts/plain_proof_host.py");
-            if(cp_file_exists(alt)){
-                strncpy(g_host_bridge, alt, sizeof(g_host_bridge) - 1);
-                g_host_bridge[sizeof(g_host_bridge) - 1] = 0;
-            }
-        }
-    }
-
-    cp_path_abs(g_host_bridge, sizeof(g_host_bridge));
-    cp_path_to_posix(g_host_bridge);
-
-    if(!cp_file_exists(g_host_bridge)){
-        fprintf(stderr, "[plain] host bridge not found: %s\n", g_host_bridge);
-    }
-
-    cp_resolve_python();
-    printf("[plain] workdir=%s\n[plain] python=%s\n[plain] bridge=%s\n",
-           g_workdir, g_python_exe, g_host_bridge);
-    fflush(stdout);
-    (void)argc; (void)argv;
 }
 
 int cp_read_file_bin(const char* path, void* buf, size_t nbytes)
@@ -291,11 +202,11 @@ static const char* cp_json_value(const char* json, const char* key)
     return NULL;
 }
 
-int cp_json_str(const char* json, const char* key, char* out, int outlen)
+/* Decode the JSON string value at p (its opening quote) into out. */
+static int json_decode_str(const char* p, char* out, int outlen)
 {
     if(!out || outlen <= 0) return 0;
     out[0] = 0;
-    const char* p = cp_json_value(json, key);
     if(!p || *p++ != '"') return 0;
     int i = 0;
     while(*p && *p != '"'){
@@ -320,6 +231,11 @@ int cp_json_str(const char* json, const char* key, char* out, int outlen)
     return 1;
 }
 
+int cp_json_str(const char* json, const char* key, char* out, int outlen)
+{
+    return json_decode_str(cp_json_value(json, key), out, outlen);
+}
+
 double cp_json_num(const char* json, const char* key)
 {
     const char* p = cp_json_value(json, key);
@@ -327,6 +243,68 @@ double cp_json_num(const char* json, const char* key)
     char* end = NULL;
     double value = strtod(p, &end);
     return end != p && isfinite(value) ? value : 0;
+}
+
+const char* cp_json_member(const char* json, const char* key)
+{
+    if(!json || !key || !*key) return NULL;
+    const size_t key_len = strlen(key);
+    const char* p = strchr(json, '{');
+    if(!p) return NULL;
+    int depth = 0;
+    for(; *p; ++p){
+        if(*p == '"'){
+            const char* begin = ++p;
+            while(*p && *p != '"'){
+                if(*p == '\\' && p[1]) ++p;
+                ++p;
+            }
+            if(!*p) return NULL;
+            if(depth != 1) continue;
+            const char* after = p + 1;
+            while(*after == ' ' || *after == '\t' || *after == '\r' || *after == '\n') ++after;
+            if(*after == ':' && (size_t)(p - begin) == key_len && !memcmp(begin, key, key_len)){
+                ++after;
+                while(*after == ' ' || *after == '\t' || *after == '\r' || *after == '\n') ++after;
+                return after;
+            }
+        } else if(*p == '{' || *p == '['){
+            ++depth;
+        } else if(*p == '}' || *p == ']'){
+            if(--depth <= 0) return NULL;
+        }
+    }
+    return NULL;
+}
+
+int cp_json_member_str(const char* json, const char* key, char* out, int outlen)
+{
+    return json_decode_str(cp_json_member(json, key), out, outlen);
+}
+
+int cp_json_rpc_response_id(const char* json, int* id)
+{
+    if(cp_json_member(json, "method")) return 0;
+    const char* p = cp_json_member(json, "id");
+    if(!p) return 0;
+    /* Some pools echo the request id back as a string. */
+    const int quoted = *p == '"';
+    if(quoted) ++p;
+    if(!(*p == '-' || (*p >= '0' && *p <= '9'))) return 0;
+    char* end = NULL;
+    const long value = strtol(p, &end, 10);
+    if(end == p || value < INT_MIN || value > INT_MAX) return 0;
+    if(quoted ? *end != '"' : (*end == '.' || *end == 'e' || *end == 'E')) return 0;
+    if(id) *id = (int)value;
+    return 1;
+}
+
+int cp_json_rpc_rejected(const char* json)
+{
+    const char* error = cp_json_member(json, "error");
+    if(error && strncmp(error, "null", 4) != 0) return 1;
+    const char* result = cp_json_member(json, "result");
+    return result && (strncmp(result, "false", 5) == 0 || strncmp(result, "null", 4) == 0);
 }
 
 static int g_pp_hash_h_override = 0;
@@ -495,7 +473,14 @@ int cp_send_all(int sock, const void* data, size_t len)
         int chunk = (len > 65536) ? 65536 : (int)len;
         int n = send(sock, p, chunk, 0);
 #else
+        /* MSG_NOSIGNAL: a peer reset returns EPIPE instead of killing the process with
+         * SIGPIPE (macOS has no MSG_NOSIGNAL; cp_tcp_connect sets SO_NOSIGPIPE there). */
+#ifdef MSG_NOSIGNAL
+        ssize_t n = send(sock, p, len, MSG_NOSIGNAL);
+#else
         ssize_t n = send(sock, p, len, 0);
+#endif
+        if(n < 0 && errno == EINTR) continue;
 #endif
         if(n <= 0){
             perror("send");

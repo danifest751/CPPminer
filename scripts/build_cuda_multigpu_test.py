@@ -23,10 +23,13 @@ if not any('libcp_proof_ffi.a' in entry for entry in link):
 compiler = (directory / 'build.make').read_text()
 cuda_command = next(line.strip() for line in compiler.splitlines()
                     if 'nvcc' in line and '-c ' in line and 'cp_gpu.cu' in line)
-nvcc = shlex.split(cuda_command)[0]
+cuda_tokens = shlex.split(cuda_command)
+nvcc_index = next(i for i, token in enumerate(cuda_tokens)
+                  if pathlib.PurePosixPath(token).name in ('nvcc', 'nvcc.exe'))
+cuda_compiler = cuda_tokens[:nvcc_index + 1]
 test_object = output.with_suffix('.o')
 output.parent.mkdir(parents=True, exist_ok=True)
-subprocess.run([nvcc, *options('CUDA_DEFINES'), *options('CUDA_INCLUDES'),
+subprocess.run([*cuda_compiler, *options('CUDA_DEFINES'), *options('CUDA_INCLUDES'),
                 *options('CUDA_FLAGS'), '-c', str(root / 'tests/cp_cuda_multigpu_test.cu'),
                 '-o', str(test_object)], cwd=build, check=True)
 link = [entry for entry in link

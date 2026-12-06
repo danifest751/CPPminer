@@ -1,7 +1,7 @@
 /*******************************************************************************
  * Case 5 gemmstone generator TU: all generator pieces + explicit HW instancing.
- * Patched gemmstone pieces live in case5_patches/ and are copied into
- * third_party/gemmstone by prepare_onednn_deps.bat (also invoked from CMake).
+ * The gemmstone pieces (with the Case 5 modifications) come from the case5 oneDNN fork and are
+ * vendored into third_party/gemmstone by prepare_onednn_deps.bat (also invoked from CMake).
  ******************************************************************************/
 
 #include <array>
@@ -54,5 +54,6 @@ constexpr typename Generator<hw>::status_stream::Endl Generator<hw>::status_stre
 
 template class Generator<HW::Gen12LP>;
 template class Generator<HW::XeHPG>;
+template class Generator<HW::Xe2>;      // Battlemage / Lunar Lake (64-byte GRFs, 16-channel dpas, LSC only)
 
 GEMMSTONE_NAMESPACE_END
