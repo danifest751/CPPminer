@@ -936,8 +936,8 @@ __kernel void case33_macro_gemm_xor(__global const char *a_pre, __global const c
  *                 lanes 0..15     lanes 16..31
  *        VGPR e   row e           row 8+e
  *      -> lanes 0..15 hold the top hash tile, lanes 16..31 the bottom one.
- *   Not yet run on gfx12 hardware: the host runs case33_wmma_selftest for both k mappings
- *   at start-up and uses the one that passes (sudot4 if none does).
+ *   At startup case33_wmma_selftest checks the selected k mapping. On failure,
+ *   automatic selection can try another backend.
  *
  * Milestones. Every KR = 128 k the 32 hash-tile words of a wave are formed in two steps:
  * each lane XORs the D elements it owns per hash tile (2 partials per WMMA block, 32 per
@@ -1629,10 +1629,12 @@ __kernel void case33_macro_gemm_xor(__global const char *a_pre, __global const c
 /* Layout self-test (host: CP_OCL_WMMA_SELFTEST=1), one wave32, using the same helpers as
    the GEMM kernel. a: 16x16 int8 row-major [m][k]; b: [n][k]; c_in, d_out: int32 [m][n].
    words[0..31]: reduce-scatter of a synthetic pattern; words[32], words[33]: the top and
-   bottom 8x16 hash-tile XOR of D via wmma_tile_partials. ksplit: gfx12 A/B k mapping. */
+   bottom 8x16 hash-tile XOR of D via wmma_tile_partials; words[34..35] describe
+   the compiled reducer (lanes per reduction, words per wave). */
 __kernel void case33_wmma_selftest(__global const int *a, __global const int *b,
                                    __global const int *c_in, __global int *d_out,
-                                   __global uint *words, int ksplit) {
+                                   __global uint *words) {
+    const int ksplit = CASE32_WMMA_G12_KSPLIT;
     WMMA_EMU_DECL(32);
     const uint lane = (uint)get_local_id(0) & 31u;
     const int col = (int)(lane & 15u);
@@ -1663,12 +1665,29 @@ __kernel void case33_wmma_selftest(__global const int *a, __global const int *b,
     d_out[wmma_c_row(6, lane) * 16 + col] = d.s6;
     d_out[wmma_c_row(7, lane) * 16 + col] = d.s7;
 
-    uint p[32];
+#if WMMA_G12_HALFRS
+    const uint word_base = lane & 16u;
+    uint p[16];
+#else
+    const uint word_base = 0;
+    uint p[WMMA_TILES];
+#endif
     #pragma unroll
-    for (int t = 0; t < 32; ++t) {
-        p[t] = (lane * 2654435761u + (uint)t * 2246822519u) ^ ((lane + 1u) * (uint)(t + 3));
+    for (uint t = 0; t < sizeof(p) / sizeof(p[0]); ++t) {
+        const uint word = word_base + t;
+        p[t] = (lane * 2654435761u + word * 2246822519u) ^ ((lane + 1u) * (word + 3u));
     }
+#if WMMA_G12_HALFRS
+    words[lane] = wmma_reduce_scatter_half16(p, lane WMMA_EMU_PASS);
+#elif WMMA_TILES == 32
     words[lane] = wmma_reduce_scatter32(p, lane WMMA_EMU_PASS);
+#else
+    words[lane] = wmma_reduce_scatter16(p, lane WMMA_EMU_PASS);
+#endif
+    if (lane == 0u) {
+        words[34] = WMMA_G12_HALFRS ? 16u : 32u;
+        words[35] = WMMA_TILES;
+    }
 
     uint q[32];
     #pragma unroll
