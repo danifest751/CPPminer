@@ -138,7 +138,12 @@ ensure_blake3() {
 
 ensure_onednn_deps() {
     local onednn_dir="${PROJECT_ROOT}/src/onednn"
-    local kernel_db="${PROJECT_ROOT}/third_party/onednn-src/src/gpu/intel/gemm/jit/selector/db/kernel.db"
+    local onednn_src="${ONEDNN_SRC:-${PROJECT_ROOT}/third_party/onednn-src}"
+    local kernel_db="${onednn_src}/src/gpu/intel/gemm/jit/selector/db/kernel.db"
+    if [[ -n "${ONEDNN_SRC:-}" ]]; then
+        ONEDNN_SRC="$(cd "$onednn_src" && pwd)" || fail "Could not resolve ONEDNN_SRC"
+        export ONEDNN_SRC
+    fi
     if [[ "$OSTYPE" != msys* && "$OSTYPE" != cygwin* ]]; then
         # Idempotent: vendors once, then re-applies case5_patches on every build.
         (cd "${onednn_dir}" && sh prepare_onednn_deps.sh) || fail "prepare_onednn_deps.sh failed"

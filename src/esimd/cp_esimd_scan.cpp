@@ -351,8 +351,11 @@ CP_ESIMD_EXPORT int cp_esimd_scan_panel(CpEsimdScan *s, void *a_blocked,
             *done = nullptr;
             auto natives = sycl::get_native<sycl::backend::opencl>(ev);
             if (!natives.empty()) {
-                clRetainEvent(natives.back());
                 *done = natives.back();
+                natives.pop_back();
+                for (cl_event native : natives) {
+                    clReleaseEvent(native);
+                }
             }
         }
         return 0;
