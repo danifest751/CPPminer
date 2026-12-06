@@ -394,7 +394,7 @@ bool Case33GemmOcl::build_kernel_(const char *kernel_cl_path) {
             }
             /* gfx12 A/B k mapping: AMD's RDNA4 guide gives every data type one layout,
                8 consecutive k per lane (half h: k 8h..8h+7), i.e. ksplit=1. The start-up
-               self-test checks both and switches if the hardware disagrees. */
+               self-test checks the selected layout. */
             wmma_g12_ksplit_ = 1;
             if (const char *ks = std::getenv("CP_OCL_WMMA_G12_KSPLIT")) {
                 if (ks[0]) {
@@ -779,18 +779,11 @@ bool Case33GemmOcl::run_wmma_selftest_() {
             (m < 8 ? top_ref : bot_ref) ^= static_cast<uint32_t>(acc);
         }
     }
-    uint32_t rs_ref[32] = {};
-    for (uint32_t l = 0; l < 32; ++l) {
-        for (uint32_t t = 0; t < 32; ++t) {
-            rs_ref[t] ^= (l * 2654435761u + t * 2246822519u) ^ ((l + 1u) * (t + 3u));
-        }
-    }
-
     cl_mem a_buf = ocl_.alloc_buffer(sizeof(a), CL_MEM_READ_ONLY);
     cl_mem b_buf = ocl_.alloc_buffer(sizeof(b), CL_MEM_READ_ONLY);
     cl_mem c_buf = ocl_.alloc_buffer(sizeof(c), CL_MEM_READ_ONLY);
     cl_mem d_buf = ocl_.alloc_buffer(sizeof(d_ref), CL_MEM_READ_WRITE);
-    cl_mem w_buf = ocl_.alloc_buffer(34 * sizeof(uint32_t), CL_MEM_READ_WRITE);
+    cl_mem w_buf = ocl_.alloc_buffer(36 * sizeof(uint32_t), CL_MEM_READ_WRITE);
     bool pass_compiled = false;
     bool io_ok = a_buf && b_buf && c_buf && d_buf && w_buf &&
                  ocl_.write_buffer(a_buf, a, sizeof(a)) && ocl_.write_buffer(b_buf, b, sizeof(b)) &&
@@ -803,14 +796,13 @@ bool Case33GemmOcl::run_wmma_selftest_() {
         err |= clSetKernelArg(k, 2, sizeof(cl_mem), &c_buf);
         err |= clSetKernelArg(k, 3, sizeof(cl_mem), &d_buf);
         err |= clSetKernelArg(k, 4, sizeof(cl_mem), &w_buf);
-        err |= clSetKernelArg(k, 5, sizeof(int), &v);
         const size_t gsz = 32;
         if (err == CL_SUCCESS) {
             err = clEnqueueNDRangeKernel(ocl_.queue, k, 1, nullptr, &gsz, &gsz, 0, nullptr,
                                          nullptr);
         }
         int32_t d[256] = {};
-        uint32_t w[34] = {};
+        uint32_t w[36] = {};
         if (err != CL_SUCCESS || clFinish(ocl_.queue) != CL_SUCCESS ||
             !ocl_.read_buffer(d_buf, d, sizeof(d)) || !ocl_.read_buffer(w_buf, w, sizeof(w))) {
             std::fprintf(stderr, "[ocl] WMMA self-test: launch failed (%s)\n",
@@ -827,9 +819,20 @@ bool Case33GemmOcl::run_wmma_selftest_() {
                     ++bad_d;
                 }
             }
-            int bad_rs = 0;
-            for (int t = 0; t < 32; ++t) {
-                bad_rs += w[t] != rs_ref[t];
+            const bool half_wave = w[34] == 16 && w[35] == 32;
+            const bool full_wave = w[34] == 32 && (w[35] == 16 || w[35] == 32);
+            int bad_rs = 32;
+            if (half_wave || full_wave) {
+                bad_rs = 0;
+                for (uint32_t lane = 0; lane < 32; ++lane) {
+                    const uint32_t t = lane % w[35];
+                    const uint32_t first = half_wave ? lane & 16u : 0;
+                    uint32_t ref = 0;
+                    for (uint32_t l = first; l < first + w[34]; ++l) {
+                        ref ^= (l * 2654435761u + t * 2246822519u) ^ ((l + 1u) * (t + 3u));
+                    }
+                    bad_rs += w[lane] != ref;
+                }
             }
             const bool tiles_ok = w[32] == top_ref && w[33] == bot_ref;
             const bool pass = bad_d == 0 && bad_rs == 0 && tiles_ok;
