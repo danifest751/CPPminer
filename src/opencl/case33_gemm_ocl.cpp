@@ -990,8 +990,8 @@ bool Case33GemmOcl::scan_for_share(const uint32_t a_key8[8], const uint32_t boun
        batch's read and inspect it. The GPU therefore always has the next batch
        queued while the host checks the last one; the old clFinish + blocking
        read left it idle for one host round trip per launch. A batch launched
-       after a hit is harmless: the kernel early-outs on found_flag and
-       t_rows/t_cols are latched by the first atomic winner. */
+       after a hit cannot overwrite the result: the first atomic winner
+       latches t_rows/t_cols. */
     cl_event read_ev[2] = {nullptr, nullptr};
     int found_slot[2] = {0, 0};
     int batch_in_slot[2] = {0, 0};
@@ -1025,6 +1025,9 @@ bool Case33GemmOcl::scan_for_share(const uint32_t a_key8[8], const uint32_t boun
 
     for (int mb0 = 0; mb0 < macro_blocks_; mb0 += macro_batch_) {
         if (should_cancel && should_cancel()) {
+            if (prev_slot >= 0 && clWaitForEvents(1, &read_ev[prev_slot]) == CL_SUCCESS) {
+                account(prev_slot);
+            }
             drain();
             return false;
         }

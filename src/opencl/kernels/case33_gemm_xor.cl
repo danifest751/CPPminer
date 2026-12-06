@@ -432,11 +432,6 @@ __kernel void case33_macro_gemm_xor(__global const char *a_pre, __global const c
                                     int fuse_jackpot, int micro_m_begin, int micro_m_count) {
     const int lid = (int)get_local_id(0);
     const int lsz = (int)get_local_size(0);
-#if !CASE32_USE_LDS
-    if (fuse_jackpot && found_flag != 0 && *found_flag != 0) {
-        return;
-    }
-#endif
 
     const int mb = mb_begin + (int)get_group_id(0);
     /* Work-group -> macro block. The linear map (im fastest) makes a 1024-launch
@@ -956,9 +951,7 @@ __kernel void case33_macro_gemm_xor(__global const char *a_pre, __global const c
     (void)blocks_per_milestone;
     (void)micro_m_begin;
     (void)micro_m_count;
-    if (fuse_jackpot && found_flag != 0 && *found_flag != 0) {
-        return;
-    }
+    /* All work-items must take part in WMMA. */
 
     const int mb = mb_begin + (int)get_group_id(0);
     int jm;
