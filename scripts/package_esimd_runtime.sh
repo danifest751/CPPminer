@@ -16,10 +16,17 @@ LIB="$KDIR/libcp_esimd.so"
 ADAPTER=$(ls "$ONEAPI"/compiler/latest/lib/libur_adapter_opencl.so.0 2>/dev/null || true)
 [ -n "$ADAPTER" ] || { echo "UR OpenCL adapter not found under $ONEAPI" >&2; exit 1; }
 
+manifest=$(mktemp "$KDIR/.esimd_runtime_files.XXXXXX")
+trap 'rm -f -- "$manifest"' EXIT
 for obj in "$LIB" "$ADAPTER"; do
     # Resolve with the oneAPI tree on the path: libumf/libhwloc/libsvml etc.
-    LD_LIBRARY_PATH="$ONEAPI/compiler/latest/lib:$ONEAPI/umf/latest/lib:$ONEAPI/tcm/latest/lib" \
-        ldd "$obj" | awk '/=> \// {print $3}' | while read -r dep; do
+    deps=$(LD_LIBRARY_PATH="$ONEAPI/compiler/latest/lib:$ONEAPI/umf/latest/lib:$ONEAPI/tcm/latest/lib" \
+        ldd "$obj")
+    if printf '%s\n' "$deps" | grep -q '=> not found'; then
+        printf 'Unresolved libraries for %s\n%s\n' "$obj" "$deps" >&2
+        exit 1
+    fi
+    printf '%s\n' "$deps" | awk '/=> \// {print $3}' | while read -r dep; do
         name=$(basename "$dep")
         case "$dep" in
             */libOpenCL.so*) ;; # the miner ships/uses the system ICD loader
@@ -29,13 +36,17 @@ for obj in "$LIB" "$ADAPTER"; do
                 ;;
             *)
                 # Already bundled by an earlier run: $ORIGIN resolves it here.
-                [ "$(cd "$(dirname "$dep")" && pwd)" = "$(cd "$KDIR" && pwd)" ] && echo "$name"
+                if [ "$(cd "$(dirname "$dep")" && pwd)" = "$(cd "$KDIR" && pwd)" ]; then
+                    echo "$name"
+                fi
                 ;;
         esac
     done
-done | sort -u > "$KDIR/.esimd_runtime_files"
+done > "$manifest"
 cp -L "$ADAPTER" "$KDIR/libur_adapter_opencl.so.0"
-echo libur_adapter_opencl.so.0 >> "$KDIR/.esimd_runtime_files"
+echo libur_adapter_opencl.so.0 >> "$manifest"
+sort -u "$manifest" -o "$manifest"
+mv -f -- "$manifest" "$KDIR/.esimd_runtime_files"
 
 # Intel's license terms for the redistributed runtime files.
 mkdir -p "$KDIR/oneapi-licensing"

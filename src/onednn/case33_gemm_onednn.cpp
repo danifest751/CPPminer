@@ -572,7 +572,24 @@ bool Case33GemmOnednn::init_context(int device_index, int platform_filter) {
     if (!info_.selectionLog.empty()) {
         std::fprintf(stderr, "[onednn] %s", info_.selectionLog.c_str());
     }
-    if (try_init_esimd_()) {
+    prep_ready_ = prep_.init(&ocl_, cp_ocl_kernel_dir(), false);
+    if (!prep_ready_) {
+        std::fprintf(stderr, "[onednn] GPU matrix prep init failed; using CPU fallback\n");
+    }
+    const char *prep_wg = std::getenv("CP_OCL_PREP_WG");
+    if (prep_ready_ && !(prep_wg && prep_wg[0] == '0') && try_init_esimd_()) {
+        const auto fits_panels = [](int dim, int batch, int tile) {
+            const int span = batch * CP_ESIMD_HASH_TILE;
+            return dim % tile == 0 && (dim <= span || span % tile == 0);
+        };
+        if (!fits_panels(init_m, row_period_batch_, esimd_tile_m_) ||
+            !fits_panels(init_n, col_period_batch_, esimd_tile_n_)) {
+            std::fprintf(stderr, "[onednn] ESIMD requires panels aligned to %dx%d\n",
+                         esimd_tile_m_, esimd_tile_n_);
+            release_esimd_();
+        }
+    }
+    if (esimd_) {
         /* The ESIMD kernel hashes 16x16 contiguous tiles. */
         info_.xorSubM = CP_ESIMD_HASH_TILE;
         info_.xorSubN = CP_ESIMD_HASH_TILE;
@@ -617,17 +634,7 @@ bool Case33GemmOnednn::init_context(int device_index, int platform_filter) {
                       hash_tile_rows_, hash_tile_cols_, num_milestones_);
     }
     context_ready_ = true;
-    prep_ready_ = prep_.init(&ocl_, cp_ocl_kernel_dir(), false);
-    if (!prep_ready_) {
-        std::fprintf(stderr, "[onednn] GPU matrix prep init failed; using CPU fallback\n");
-        if (esimd_) {
-            /* Only the GPU prep writes the blocked operand layouts, and the hash
-             * tile was already set for the ESIMD kernel. */
-            std::fprintf(stderr, "[onednn] ESIMD scan needs GPU prep; retry with "
-                                 "CP_INTEL_GEMM=gemmstone\n");
-            return false;
-        }
-    } else if (esimd_) {
+    if (esimd_) {
         prep_.set_esimd_layout(true, esimd_es_);
     }
     if (!build_jackpot_kernel_()) {
@@ -1217,8 +1224,7 @@ void Case33GemmOnednn::release_esimd_() {
     esimd_ = false;
 }
 
-/* One ESIMD launch per panel on the miner's queue; the host keeps one panel in
- * flight and reads the previous panel's found flag after its kernel event. */
+/* ESIMD panels share a hit buffer. Finish each read before launching the next writer. */
 int Case33GemmOnednn::scan_esimd_(int *out_found, int *out_t_rows, int *out_t_cols,
                                   uint64_t *out_tiles_scanned,
                                   const std::function<bool()> &should_cancel,
@@ -1263,6 +1269,22 @@ int Case33GemmOnednn::scan_esimd_(int *out_found, int *out_t_rows, int *out_t_co
             break;
         }
         const int s = static_cast<int>(i & 1);
+        if (i >= 1) {
+            const int ps = s ^ 1;
+            if (clWaitForEvents(1, &rd_ev[ps]) != CL_SUCCESS) {
+                ok = false;
+                break;
+            }
+            tiles_scanned += static_cast<uint64_t>(panels[i - 1].m / hm) * (panels[i - 1].n / hn);
+            if (on_progress) {
+                on_progress(tiles_scanned);
+            }
+            if (esimd_found_host_[ps][0]) {
+                found = 1;
+                found_slot = ps;
+                break;
+            }
+        }
         const Panel &p = panels[i];
         void *kernel_done = nullptr;
         if (scan_panel(esimd_scan_, a_buf_, b_buf_, esimd_found_, p.m0, p.n0, p.m, p.n,
@@ -1282,33 +1304,21 @@ int Case33GemmOnednn::scan_esimd_(int *out_found, int *out_t_rows, int *out_t_co
             break;
         }
         clFlush(ocl_.queue);
-        if (i >= 1) {
-            const int ps = s ^ 1;
-            if (clWaitForEvents(1, &rd_ev[ps]) != CL_SUCCESS) {
-                ok = false;
-                break;
-            }
-            tiles_scanned += static_cast<uint64_t>(panels[i - 1].m / hm) * (panels[i - 1].n / hn);
+    }
+    reinterpret_cast<cp_esimd_wait_fn>(esimd_wait_fn_)(esimd_scan_);
+    ok = clFinish(ocl_.queue) == CL_SUCCESS && ok;
+    if (ok && !found) {
+        const int last = static_cast<int>((panels.size() - 1) & 1);
+        ok = clWaitForEvents(1, &rd_ev[last]) == CL_SUCCESS;
+        if (ok) {
+            tiles_scanned += static_cast<uint64_t>(panels.back().m / hm) * (panels.back().n / hn);
             if (on_progress) {
                 on_progress(tiles_scanned);
             }
-            if (esimd_found_host_[ps][0]) {
+            if (esimd_found_host_[last][0]) {
                 found = 1;
-                found_slot = ps;
+                found_slot = last;
             }
-        }
-    }
-    reinterpret_cast<cp_esimd_wait_fn>(esimd_wait_fn_)(esimd_scan_);
-    clFinish(ocl_.queue);
-    if (ok && !found) {
-        const int last = static_cast<int>((panels.size() - 1) & 1);
-        tiles_scanned += static_cast<uint64_t>(panels.back().m / hm) * (panels.back().n / hn);
-        if (on_progress) {
-            on_progress(tiles_scanned);
-        }
-        if (esimd_found_host_[last][0]) {
-            found = 1;
-            found_slot = last;
         }
     }
     release(rd_ev[0]);
@@ -1434,8 +1444,10 @@ int Case33GemmOnednn::scan_pipelined_(int *out_found, int *out_t_rows, int *out_
         release(gemm_ev[s]);
         gemm_ev[s] = gemm_done;
         release(rd_ev[s]);
+        const cl_event wait_for[] = {gemm_ev[s], rd_ev[s ^ 1]};
+        const cl_uint wait_count = wait_for[1] ? 2 : 1;
         if (!enqueue_jackpot_panel_(pipe_queue_, pipe_tile_xor_[s], p.tile_count, p.tile_cols,
-                                    p.tr_base, p.tc_base, 1, &gemm_ev[s], &jp_ev[s]) ||
+                                    p.tr_base, p.tc_base, wait_count, wait_for, &jp_ev[s]) ||
             clEnqueueReadBuffer(pipe_queue_, found_buf_, CL_FALSE, flag_off, sizeof(int),
                                 &pipe_found_host_[s], 1, &jp_ev[s], &rd_ev[s]) != CL_SUCCESS) {
             ok = false;
@@ -1455,14 +1467,17 @@ int Case33GemmOnednn::scan_pipelined_(int *out_found, int *out_t_rows, int *out_
             found = pipe_found_host_[ps] != 0;
         }
     }
-    clFinish(pipe_queue_);
+    ok = clFinish(pipe_queue_) == CL_SUCCESS && ok;
     if (ok && !found) {
         const int last = static_cast<int>((panels.size() - 1) & 1);
-        tiles_scanned += static_cast<uint64_t>(panels.back().tile_count);
-        if (on_progress) {
-            on_progress(tiles_scanned);
+        ok = clWaitForEvents(1, &rd_ev[last]) == CL_SUCCESS;
+        if (ok) {
+            tiles_scanned += static_cast<uint64_t>(panels.back().tile_count);
+            if (on_progress) {
+                on_progress(tiles_scanned);
+            }
+            found = pipe_found_host_[last] != 0;
         }
-        found = pipe_found_host_[last] != 0;
     }
     for (int s = 0; s < 2; ++s) {
         release(gemm_ev[s]);

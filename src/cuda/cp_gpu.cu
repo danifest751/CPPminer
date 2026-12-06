@@ -2893,6 +2893,7 @@ int cp_gpu_mine_attempt(
     (void)h_Bt_sig;
     const double attempt_t0 = cp_now_sec();
     g_share_gpu = -1;
+    if(out_tiles_scanned) *out_tiles_scanned = 0;
     g_shared_a = cpu_matrices != 0;
     uint8_t a_key_local[32];
     const uint8_t* scan_key = a_key;
@@ -2954,6 +2955,7 @@ int cp_gpu_mine_attempt(
         CU_CHECK(cudaMemcpy(g0->d_a_key8, a_key32, 32, cudaMemcpyHostToDevice));
         CU_CHECK(cudaMemcpy(g0->d_found, &zero, sizeof(int), cudaMemcpyHostToDevice));
         for(int i = 1; i < g_ngpu; i++){
+            if(cp_job_should_cancel()) return -1;
             GpuCtx* g = &g_gpus[i];
             ensure_buffers(g, m, n);
             CU_CHECK(cudaSetDevice(g->dev));
