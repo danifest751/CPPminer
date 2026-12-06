@@ -9,6 +9,9 @@
 #   powershell -ExecutionPolicy Bypass -File build.ps1 -Backend Cpu,Wgpu
 #   powershell -ExecutionPolicy Bypass -File build.ps1 -Backend Cpu,Cuda,OpenCl,OneDnn -CudaArch 75
 #   powershell -ExecutionPolicy Bypass -File build.ps1 -Backend Cuda -EnableCublas
+#   powershell -ExecutionPolicy Bypass -File build.ps1 -Backend Cpu,IntelNpu
+#     (IntelNpu: Pearl on the Intel NPU; the first build fetches, patches and builds OpenVINO and the NPU
+#      compiler through src\pearl\intel_npu\prepare_intel_npu_deps.ps1, which takes hours)
 #
 # Requires: MSVC, CMake, and (for proofs / wgpu) cargo. OpenCL headers/CUTLASS are
 # fetched as needed. The script snapshots and restores your shell environment.
@@ -44,7 +47,8 @@ foreach ($i in 0..($BackendList.Count - 1)) {
         '^(?i)cuda$'   { $BackendList[$i] = 'Cuda' }
         '^(?i)cpu$'    { $BackendList[$i] = 'Cpu' }
         '^(?i)wgpu$'   { $BackendList[$i] = 'Wgpu' }
-        default { throw "Unknown backend '$($BackendList[$i])' (valid: Cpu,Cuda,OpenCl,OneDnn,Wgpu)" }
+        '^(?i)(intelnpu|intel_npu|npu)$' { $BackendList[$i] = 'IntelNpu' }
+        default { throw "Unknown backend '$($BackendList[$i])' (valid: Cpu,Cuda,OpenCl,OneDnn,Wgpu,IntelNpu)" }
     }
 }
 $EnableCpu = $BackendList -contains "Cpu"
@@ -52,8 +56,9 @@ $EnableCuda = $BackendList -contains "Cuda"
 $EnableOpenCl = $BackendList -contains "OpenCl"
 $EnableOneDnn = $BackendList -contains "OneDnn"
 $EnableWgpu = $BackendList -contains "Wgpu"
-if (-not ($EnableCpu -or $EnableCuda -or $EnableOpenCl -or $EnableOneDnn -or $EnableWgpu)) {
-    throw "Select at least one backend: -Backend Cpu,Cuda,OpenCl,OneDnn,Wgpu"
+$EnableIntelNpu = $BackendList -contains "IntelNpu"
+if (-not ($EnableCpu -or $EnableCuda -or $EnableOpenCl -or $EnableOneDnn -or $EnableWgpu -or $EnableIntelNpu)) {
+    throw "Select at least one backend: -Backend Cpu,Cuda,OpenCl,OneDnn,Wgpu,IntelNpu"
 }
 if ($EnableCublas -and -not $EnableCuda) {
     throw "-EnableCublas requires -Backend Cuda (or Cpu,Cuda / ...)"
@@ -162,13 +167,17 @@ function Find-CudaRoot {
     throw "CUDA Toolkit not found (needed when -Backend includes Cuda)."
 }
 
+# Every installed GPU's arch ("75;120" on a mixed rig): a GPU without its own arch in the build
+# runs JIT-compiled PTX of another arch, with that arch's kernel tuning.
 function Get-GpuArch {
     if ($CudaArch) { return $CudaArch.Trim() }
     try {
-        $cap = & nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>$null | Select-Object -First 1
-        if ($cap -match '(\d+)\.(\d+)') {
-            return "$($Matches[1])$($Matches[2])"
-        }
+        $archs = @(
+            & nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>$null |
+                ForEach-Object { if ("$_" -match '(\d+)\.(\d+)') { "$($Matches[1])$($Matches[2])" } } |
+                Sort-Object { [int]$_ } -Unique
+        )
+        if ($archs.Count -gt 0) { return ($archs -join ';') }
     } catch {}
     return "75"
 }
@@ -310,19 +319,20 @@ function Ensure-OneDnnDeps {
     $prep = Join-Path $onednnDir "prepare_onednn_deps.bat"
     if (-not (Test-Path $prep)) { throw "Missing $prep" }
     $problemHpp = Join-Path $onednnDir "third_party\gemmstone\include\gemmstone\problem.hpp"
-    $kernelDb = Join-Path $Root "third_party\onednn-src\src\gpu\intel\gemm\jit\selector\db\kernel.db"
+    $kernelDb = Join-Path $onednnDir "third_party\gemmstone\selector\db\kernel.db"
     $needsPrep = -not (Test-Path $kernelDb)
     if (-not $needsPrep -and (Test-Path $problemHpp)) {
         $needsPrep = -not (Select-String -Path $problemHpp -Pattern "case5TileXor" -Quiet)
     }
     if (-not $needsPrep) {
-        Write-Host "=== OneDNN/gemmstone deps OK; re-applying case5_patches ==="
+        Write-Host "=== OneDNN/gemmstone deps OK; syncing from the case5 oneDNN fork ==="
     } else {
         Write-Host "=== Fetching oneDNN/gemmstone deps for Intel GPU backend ==="
     }
     Push-Location $onednnDir
     try {
-        cmd /c "prepare_onednn_deps.bat"
+        # Full path: cmd does not always start in the PowerShell location (the script cd's to its own dir).
+        cmd /c "`"$prep`""
         if ($LASTEXITCODE -ne 0) { throw "prepare_onednn_deps.bat failed" }
     } finally {
         Pop-Location
@@ -331,8 +341,33 @@ function Ensure-OneDnnDeps {
         throw "OneDNN deps missing after prepare_onednn_deps.bat ($kernelDb)"
     }
     if (-not (Select-String -Path $problemHpp -Pattern "case5TileXor" -Quiet)) {
-        throw "Case5 patches missing in $problemHpp — run: cd src\onednn && prepare_onednn_deps.bat refresh"
+        throw "Vendored gemmstone is not the case5 fork ($problemHpp) - run: cd src\onednn && prepare_onednn_deps.bat refresh"
     }
+}
+
+function Ensure-IntelNpuDeps {
+    $prep = Join-Path $Root "src\pearl\intel_npu\prepare_intel_npu_deps.ps1"
+    if (-not (Test-Path $prep)) { throw "Missing $prep" }
+    Write-Host "=== Intel NPU deps: OpenVINO + patched NPU compiler (prepare_intel_npu_deps.ps1) ==="
+    # Own process: the script imports the MSVC environment and runs long Ninja builds.
+    & powershell -NoProfile -ExecutionPolicy Bypass -File $prep
+    if ($LASTEXITCODE -ne 0) { throw "prepare_intel_npu_deps.ps1 failed" }
+    $paths = Join-Path $Root "third_party\intel_npu\paths.cmake"
+    if (-not (Test-Path $paths)) { throw "Intel NPU deps missing after prepare ($paths)" }
+}
+
+function Copy-IntelNpuRuntime([string]$BuiltDir) {
+    # The OpenVINO runtime, the patched compiler and the TileXorAcc kernel, next to the root cppminer.exe.
+    foreach ($name in @("openvino.dll", "openvino_intel_npu_plugin.dll", "openvino_intel_npu_compiler.dll",
+                        "openvino_intel_npu_compiler_loader.dll", "tbb12.dll", "tbbbind_2_5.dll", "tbbmalloc.dll",
+                        "plugins.xml")) {
+        $src = Join-Path $BuiltDir $name
+        if (Test-Path $src) { Copy-Item $src (Join-Path $Root $name) -Force }
+    }
+    $kernelDst = Join-Path $Root "kernels\intel_npu"
+    New-Item -ItemType Directory -Force -Path $kernelDst | Out-Null
+    Copy-Item (Join-Path $Root "src\pearl\intel_npu\kernels\*.elf") $kernelDst -Force
+    Write-Host "=== Copied the OpenVINO runtime, patched NPU compiler and kernels\intel_npu ==="
 }
 
 function Ensure-Blake3 {
@@ -360,17 +395,25 @@ function Ensure-Blake3 {
 function Invoke-External {
     param(
         [Parameter(Mandatory = $true)][scriptblock]$Command,
-        [Parameter(Mandatory = $true)][string]$FailureMessage
+        [Parameter(Mandatory = $true)][string]$FailureMessage,
+        # Write straight to the console instead of piping through PowerShell. MSBuild switches
+        # the console to UTF-8 on non-English Windows; piped output would still be decoded
+        # with the old code page (e.g. 936) and come out garbled.
+        [switch]$Direct
     )
     $prevEap = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     $exitCode = 0
     try {
-        & $Command 2>&1 | ForEach-Object {
-            if ($_ -is [System.Management.Automation.ErrorRecord]) {
-                Write-Host $_.ToString()
-            } else {
-                Write-Host $_
+        if ($Direct) {
+            & $Command
+        } else {
+            & $Command 2>&1 | ForEach-Object {
+                if ($_ -is [System.Management.Automation.ErrorRecord]) {
+                    Write-Host $_.ToString()
+                } else {
+                    Write-Host $_
+                }
             }
         }
         if ($null -ne $LASTEXITCODE) { $exitCode = $LASTEXITCODE }
@@ -399,7 +442,7 @@ try {
     New-Item -ItemType Directory -Force -Path $BuildDir | Out-Null
     Ensure-Blake3
 
-    Write-Host "=== Backend: $($BackendList -join ',') (CPU=$EnableCpu CUDA=$EnableCuda OpenCL=$EnableOpenCl OneDNN=$EnableOneDnn WGPU=$EnableWgpu CUBLAS=$EnableCublas) ==="
+    Write-Host "=== Backend: $($BackendList -join ',') (CPU=$EnableCpu CUDA=$EnableCuda OpenCL=$EnableOpenCl OneDNN=$EnableOneDnn WGPU=$EnableWgpu IntelNPU=$EnableIntelNpu CUBLAS=$EnableCublas) ==="
 
     if ($EnableOpenCl -or $EnableOneDnn) {
         $null = Ensure-OpenClHeaders
@@ -407,6 +450,9 @@ try {
     }
     if ($EnableOneDnn) {
         Ensure-OneDnnDeps
+    }
+    if ($EnableIntelNpu) {
+        Ensure-IntelNpuDeps
     }
     if ($EnableCuda) {
         $null = Ensure-Cutlass
@@ -433,6 +479,7 @@ try {
         "-DCP_ENABLE_OPENCL=$(if ($EnableOpenCl) { 'ON' } else { 'OFF' })",
         "-DCP_ENABLE_ONEDNN=$(if ($EnableOneDnn) { 'ON' } else { 'OFF' })",
         "-DCP_ENABLE_WGPU=$(if ($EnableWgpu) { 'ON' } else { 'OFF' })",
+        "-DCP_ENABLE_INTEL_NPU=$(if ($EnableIntelNpu) { 'ON' } else { 'OFF' })",
         "-DCP_ENABLE_CUBLAS=$(if ($EnableCublas) { 'ON' } else { 'OFF' })"
     )
     if ($EnableCuda -and $CudaArch) {
@@ -442,7 +489,7 @@ try {
     Write-Host "=== CMake configure ==="
     Invoke-External -Command { & $script:CmakeExe @cmakeArgs } -FailureMessage "cmake configure failed"
     Write-Host "=== CMake build ==="
-    Invoke-External -Command { & $script:CmakeExe --build $CmakeBuild --config Release } -FailureMessage "cmake build failed"
+    Invoke-External -Command { & $script:CmakeExe --build $CmakeBuild --config Release } -FailureMessage "cmake build failed" -Direct
 
     $built = @(
         (Join-Path $CmakeBuild "Release\cppminer.exe"),
@@ -450,18 +497,21 @@ try {
     ) | Where-Object { Test-Path $_ } | Select-Object -First 1
     if (-not $built) { throw "cppminer.exe not found under $CmakeBuild" }
     Copy-Item $built $OutExe -Force
+    if ($EnableIntelNpu) {
+        Copy-IntelNpuRuntime (Split-Path -Parent $built)
+    }
     if ($EnableOpenCl -or $EnableOneDnn) {
         Copy-OpenClKernels
     }
     if ($EnableWgpu) {
         $wgpuDll = @(
-            (Join-Path $CmakeBuild "Release\cp_wgpu_ffi.dll"),
-            (Join-Path $CmakeBuild "cp_wgpu_ffi.dll"),
-            (Join-Path $Root "rust\cp-wgpu-ffi\target\release\cp_wgpu_ffi.dll")
+            (Join-Path $CmakeBuild "Release\cp_quantus_wgpu_ffi.dll"),
+            (Join-Path $CmakeBuild "cp_quantus_wgpu_ffi.dll"),
+            (Join-Path $Root "rust\cp-quantus-wgpu-ffi\target\release\cp_quantus_wgpu_ffi.dll")
         ) | Where-Object { Test-Path $_ } | Select-Object -First 1
         if ($wgpuDll) {
-            Copy-Item $wgpuDll (Join-Path $Root "cp_wgpu_ffi.dll") -Force
-            Write-Host "=== Copied cp_wgpu_ffi.dll ==="
+            Copy-Item $wgpuDll (Join-Path $Root "cp_quantus_wgpu_ffi.dll") -Force
+            Write-Host "=== Copied cp_quantus_wgpu_ffi.dll ==="
         }
         $pearlWgpuDll = @(
             (Join-Path $CmakeBuild "Release\cp_pearl_wgpu_ffi.dll"),

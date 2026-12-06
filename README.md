@@ -1,363 +1,196 @@
 # CPPminer
 
-Cross-Platform Pearl (now multi-algo) miner written in C++. Select the algorithm at runtime with `--algo` (default `pearl`).
+**C**ross-**P**latform **P**earl **miner** written in C++. It started as a Pearl miner and is now multi-algo, mining **Pearl** and **Quantus**. It runs on almost any hardware: x86 and ARM CPUs, NVIDIA, AMD and Intel GPUs, Intel Core Ultra NPUs and Snapdragon DSPs. Tested on LuckyPool, HeroMiners and Kryptex.
 
-| Algo | Backends | PoW |
-|------|----------|-----|
-| `pearl` | `cpu` / `cuda` / `opencl` / `onednn` / `wgpu` | GEMM+XOR jackpot + `plain_proof` |
-| `quantus` | `cpu` / `wgpu` / `opencl` | Poseidon2 QPoW (`qpow-poseidon2`) |
+## Supported hardware
 
-Pool / job logistics live under `src/common/`. Pearl compute backends are separate worker directories; Quantus lives under `src/qpow/`:
+Pick the backend for your hardware with `--backend`:
 
-| Backend | Directory | Status |
-|---------|-----------|--------|
-| CPU | `src/cpu/` | Pearl: fused GEMM+XOR (contiguous 8×16) |
-| CUDA | `src/cuda/` | Pearl: Pascal CUTLASS fused GEMM+XOR+jackpot |
-| OpenCL | `src/opencl/` | Pearl: fused GEMM+XOR+jackpot (AMD / generic OpenCL) |
-| OneDNN | `src/onednn/` | Pearl: Intel GPU gemmstone IGEMM + tile XOR + GPU jackpot |
-| Pearl wgpu | `src/pearl/wgpu/` + `rust/cp-pearl-wgpu-ffi` | Pearl: WGSL fused GEMM+XOR+jackpot (Vulkan / DX12 / Metal), optional LDS staging |
-| Quantus CPU | `src/qpow/cpu/` | Poseidon2 midstate search (scalar + AVX2 4-wide) |
-| Quantus wgpu | `src/qpow/wgpu/` + `rust/cp-wgpu-ffi` | GpuEngine FFI |
-| Quantus OpenCL | `src/qpow/opencl/` | Poseidon2 ulong kernel (port of mining_u64.wgsl) |
+| Hardware | `--backend` | Pearl | Quantus |
+|---------------|-------------|:-----:|:-------:|
+| Any x86 or ARM CPU | `cpu` (default) | ✓ | ✓ |
+| NVIDIA GPU (now optimized for GTX 10-series) | `cuda` | ✓ | ✓ |
+| Intel Arc, Iris Xe, UHD 7xx and Core Ultra graphics | `onednn` | ✓ | |
+| AMD and other GPUs, older Intel graphics (UHD 6xx and earlier) | `opencl` | ✓ | ✓ |
+| Any GPU with Vulkan, DirectX 12 or Metal | `wgpu` | ✓ | ✓ |
+| Intel Core Ultra NPU | `intel_npu` | ✓ | |
+| Snapdragon phone or board (Hexagon DSP) | `hexagon` | ✓ | |
 
-## Requirements
+`--algo pearl` is the default; add `--algo quantus` for Quantus. A build only contains the backends it was built with; asking for a missing one stops the miner with an error.
 
-- MSVC + **CMake** (Windows) or GCC/Clang + CMake (Linux/macOS)
-- **Rust toolchain** (`cargo` / `rustup`, or `conda install -c conda-forge rust`) for in-process proof build and `--verify`
-- **CPU build:** portable scalar baseline with runtime ISA dispatch: x86 AVX2/SSSE3/scalar and AArch64 DotProd/NEON/scalar (`--simd`)
-- **CUDA build:** NVIDIA GPU + CUDA Toolkit 12.x (+ CUTLASS, fetched by `build.ps1`).
-- **OpenCL build:** OpenCL 1.2 runtime ICD from the GPU driver. Windows builds link vendored `third_party/opencl/lib/x64/OpenCL.lib` + Khronos headers (no CUDA/oneAPI/AMD SDK). Optional `cl_khr_integer_dot_product`, `__builtin_amdgcn_sdot4`.
-- **OneDNN build:** Intel XeLP/XeHPG GPU + OpenCL + vendored oneDNN gemmstone/ngen (see `src/onednn/README.md`).
-- **wgpu build:** Rust toolchain. Enable with `-DCP_ENABLE_WGPU=ON` / `-Backend Wgpu`. Builds two FFI crates: `rust/cp-pearl-wgpu-ffi` (Pearl) and `rust/cp-wgpu-ffi` (Quantus; build scripts fetch [`Quantus-Network/quantus-miner`](https://github.com/Quantus-Network/quantus-miner) into `third_party/quantus-miner` for `engine-gpu`).
+For measured hashrates on each kind of hardware, see [Performance](#performance).
 
-## Build options (CMake)
+## Quick start
 
-```bash
-cmake -S . -B build \
-  -DCP_ENABLE_CPU=ON \
-  -DCP_ENABLE_CUDA=OFF \
-  -DCP_ENABLE_OPENCL=OFF \
-  -DCP_ENABLE_ONEDNN=OFF
-cmake --build build --config Release
+### Windows
+
+1. Download the latest release zip and extract it.
+2. Open `start_pearl.bat` in a text editor and set `WALLET` to your Pearl wallet address (and `WORKER` to a name for this machine, if you like).
+3. Double-click `start_pearl.bat`.
+
+That mines Pearl on the CPU at LuckyPool. For other hardware, run `cppminer.exe` from a terminal in the same folder, or change the `--backend` line in the bat file:
+
+```bat
+:: NVIDIA GPU
+cppminer.exe --backend cuda --devices 0 --pool stratum+tcp://pearl-eu.lproute.com:3360 --wallet YOUR_WALLET --worker rig01
+
+:: Intel Arc GPU
+cppminer.exe --backend onednn --devices 0 --pool stratum+tcp://pearl-eu.lproute.com:3360 --wallet YOUR_WALLET --worker rig01
+
+:: AMD GPU
+cppminer.exe --backend opencl --devices 0 --pool stratum+tcp://pearl-eu.lproute.com:3360 --wallet YOUR_WALLET --worker rig01
+
+:: Quantus on the CPU
+cppminer.exe --algo quantus --backend cpu --pool stratum+tcp://eu.lproute.com:5660 --wallet YOUR_QUANTUS_WALLET --worker rig01
 ```
 
-| Option | Default | Meaning |
-|--------|---------|---------|
-| `CP_ENABLE_CPU` | ON | CPU worker |
-| `CP_ENABLE_CUDA` | OFF | CUDA/CUTLASS worker |
-| `CP_ENABLE_OPENCL` | OFF | OpenCL worker |
-| `CP_ENABLE_ONEDNN` | OFF | Intel GPU oneDNN/gemmstone worker |
-| `CP_ENABLE_WGPU` | OFF | wgpu workers: Pearl (`cp-pearl-wgpu-ffi`) and Quantus GpuEngine (`cp-wgpu-ffi`; fetches `third_party/quantus-miner`) |
-| `CP_ENABLE_CUBLAS` | OFF | Link cuBLAS for `--cublas-period` debug path (needs CUDA) |
-| `CP_CUDA_ARCH` | native | e.g. `61` for Pascal |
+The Intel NPU backend needs an extra download; see [Intel NPU](#intel-npu).
 
-Enable multiple backends in one binary; select at runtime with `--backend`. Both algos are always compiled in; use `--algo pearl|quantus`. Runtime and compile-time **algo×backend matrix**:
+### Linux, macOS, Android
 
-| | cpu | cuda | opencl | onednn | wgpu |
-|--|-----|------|--------|--------|------|
-| pearl | ✓ | ✓ | ✓ | ✓ | ✓ |
-| quantus | ✓ | ✗ | ✓ | ✗ | ✓ |
+Build from source (see [docs/building.md](docs/building.md)), e.g. for the CPU and OpenCL:
 
-## Build (Windows)
-
-Requires MSVC Build Tools and CMake (same CMake pipeline as `build.sh` on *nix). CPU-only default:
-
-```powershell
-powershell -ExecutionPolicy Bypass -File build.ps1
-# equivalent: -Backend Cpu
+```sh
+./build.sh --backend cpu,opencl
+./cppminer --backend cpu --wallet YOUR_WALLET --worker rig01
 ```
 
-CUDA, OpenCL, or combinations (comma-separated list):
+On Android, build in Termux ([notes](docs/termux_note.md)). The Snapdragon DSP backend has its own guide: [src/pearl/hexagon/README.md](src/pearl/hexagon/README.md).
 
-```powershell
-powershell -ExecutionPolicy Bypass -File build.ps1 -Backend Cpu,OpenCl,OneDnn
-powershell -ExecutionPolicy Bypass -File build.ps1 -Backend Cpu,Wgpu
-powershell -ExecutionPolicy Bypass -File build.ps1 -Backend Cpu,Cuda,OpenCl
-# Optional debug: link cuBLAS (large DLLs; not needed for production CUTLASS path)
-powershell -ExecutionPolicy Bypass -File build.ps1 -Backend Cuda -EnableCublas -CudaArch 61
+### Find your device and test it
+
+```sh
+cppminer --backend opencl --list-devices      # device numbers for --devices
+cppminer --backend opencl --devices 0 --mock  # mine offline until one share, check it, exit
 ```
 
-Produces `cppminer.exe` in the repo root (plus `cp_pearl_wgpu_ffi.dll` and `cp_wgpu_ffi.dll` when wgpu is enabled).
+`--mock` needs no pool or wallet. It confirms the miner works on your hardware before you point it at a pool; on slow devices it can take a few minutes.
 
-## Build (*nix)
-```bash
-./build.sh --backend cpu,opencl,onednn,cuda
-./build.sh --backend cpu,wgpu
-```
-This scipt pulls third-party dependencies and execute cmake.
-## Run
+## Common options
 
-```powershell
-# Pearl CPU (default --algo pearl)
-.\cppminer.exe --algo pearl --backend cpu --wallet prl1... --worker worker_name
+| Option | What it does |
+|--------|--------------|
+| `--backend NAME` | Hardware to mine on: `cpu`, `cuda`, `opencl`, `onednn`, `wgpu`, `intel_npu`, `hexagon` |
+| `--algo NAME` | `pearl` (default) or `quantus` |
+| `--devices N` | Which GPU to use (from `--list-devices`) |
+| `--list-devices` | Show the devices for the chosen backend and exit |
+| `--pool URL` | Pool address, `stratum+tcp://host:port` |
+| `--wallet ADDRESS` | Your wallet address |
+| `--worker NAME` | Name for this machine on the pool (default `rig01`) |
+| `--pool-pass TEXT` | Pool password (default `x`); Kryptex reads `d=NUMBER` from it |
+| `--threads N` | CPU: number of threads (default: all). Use fewer to keep the computer responsive |
+| `--simd NAME` | CPU: force a kernel (`avx2`, `avxvnni`, ...). The default picks the best one for your CPU |
+| `--api-port N` | Serve hashrate and share stats over HTTP on port N ([details](docs/api.md)) |
+| `--api-bind ADDR` | Address for the stats API (default `127.0.0.1`; `0.0.0.0` to reach it from other machines) |
+| `--mock` | Offline test: mine until one share, verify it and exit |
 
-# Quantus CPU (LuckyPool / compatible stratum; --pool required, no default host)
-.\cppminer.exe --algo quantus --backend cpu --threads 8 `
-  --pool stratum+tcp://HOST:PORT --wallet qzpp... --worker worker_name
+Options take `--option VALUE` or `--option=VALUE`. A mistyped option stops the miner before it starts. All options, including GPU tuning: [docs/options.md](docs/options.md).
 
-# Quantus wgpu (requires -Backend Wgpu / CP_ENABLE_WGPU build)
-.\cppminer.exe --backend wgpu --list-devices
-.\cppminer.exe --algo quantus --backend wgpu --devices 0 `
-  --pool stratum+tcp://HOST:PORT --wallet qzpp... --worker worker_name
-# Omit --devices to use all mining adapters (discrete preferred).
+## Multiple GPUs
 
-# Quantus OpenCL (requires -Backend OpenCl / CP_ENABLE_OPENCL)
-.\cppminer.exe --backend opencl --list-devices
-.\cppminer.exe --algo quantus --backend opencl --devices 0 `
-  --pool stratum+tcp://HOST:PORT --wallet qzpp... --worker worker_name
-```
+Currently one process mines on one GPU. For several GPUs, start one miner per GPU with its own `--devices`, `--worker` (and `--api-port`, if you use the API):
 
-```powershell
-# CUDA (CUTLASS fused GEMM+jackpot)
-.\cppminer.exe --backend cuda --pool stratum+tcp://pearl-cpu-eu1.luckypool.io:3370 `
-  --wallet prl1... --worker worker_name --devices 0
-
-# CUDA debug: cuBLAS period GEMM + separate XOR/jackpot (requires -EnableCublas build)
-.\cppminer.exe --backend cuda --cublas-period --pool stratum+tcp://pearl-cpu-eu1.luckypool.io:3370 `
-  --wallet prl1... --worker worker_name --devices 0
-
-# OpenCL (LuckyPool production layout)
-.\cppminer.exe --backend opencl --pool stratum+tcp://pearl-eu1.luckypool.io:3360 `
-  --wallet prl1... --worker worker_name
-
-# Pearl wgpu (requires -Backend Wgpu / CP_ENABLE_WGPU; LDS staging auto-on for discrete GPUs)
-.\cppminer.exe --backend wgpu --pool stratum+tcp://pearl-eu1.luckypool.io:3360 `
-  --wallet prl1... --worker worker_name --devices 0
-
-# OneDNN (Intel GPU gemmstone + GPU jackpot)
-.\cppminer.exe --backend onednn --pool stratum+tcp://pearl-eu1.luckypool.io:3360 `
-  --wallet prl1... --worker worker_name
-
-# OneDNN fused path (single kernel: IGEMM + fold + BLAKE3 + in-kernel jackpot)
-.\cppminer.exe --backend onednn --fused-jackpot --pool stratum+tcp://pearl-eu1.luckypool.io:3360 `
-  --wallet prl1... --worker worker_name
-
-# Offline mock: first share + verify (no pool)
-.\cppminer.exe --backend onednn --mock
-.\cppminer.exe --backend cuda --mock
-.\cppminer.exe --backend opencl --mock
-.\cppminer.exe --backend wgpu --devices 0 --mock
-.\cppminer.exe --backend cpu --mock
-.\cppminer.exe --algo quantus --backend cpu --mock
-.\cppminer.exe --algo quantus --backend opencl --devices 0 --mock
-.\cppminer.exe --algo quantus --backend wgpu --devices 0 --mock
+```bat
+start cppminer.exe --backend cuda --devices 0 --pool stratum+tcp://pearl-eu.lproute.com:3360 --wallet YOUR_WALLET --worker rig01-gpu0
+start cppminer.exe --backend cuda --devices 1 --pool stratum+tcp://pearl-eu.lproute.com:3360 --wallet YOUR_WALLET --worker rig01-gpu1
 ```
 
-### Options
+## Intel NPU
 
-| Flag | Description |
-|------|-------------|
-| `--algo` | `pearl` (default) or `quantus` (`qpow` / `qpow-poseidon2` aliases). Quantus: `cpu` / `wgpu` / `opencl`; Pearl: `cpu` / `cuda` / `opencl` / `onednn` / `wgpu`. `--pool` required for Quantus unless `--mock` |
-| `--backend` | `cpu` / `cuda` / `opencl` / `onednn` / `wgpu` (must be compiled in; must be valid for `--algo`) |
-| `--pool` | `stratum+tcp://host:port` (required for `--algo quantus` unless `--mock`) |
-| `--wallet` | Wallet address (required unless `--mock`) |
-| `--worker` | Worker name (default `rig01`) |
-| `--threads N` | Quantus: OpenMP mine threads (default: all hardware threads / `OMP_NUM_THREADS`) |
-| `--devices` | CUDA device ids, OpenCL flat index, or wgpu mining-adapter indices (`--list-devices`) |
-| `--list-devices` | List devices for the selected backend and exit |
-| `--m N`, `--n N` | Matrix rows / columns in units of 1024 (default 128 = 131072; each ≤ 256, `m*n` ≤ 128×128) || `--cpu-gen` | Host matrix prep on GPU paths (OpenCL ~1 GiB VRAM; CUDA debug) |
-| `--cutlass-fused` | CUDA: fused CUTLASS GEMM + jackpot (**default**) |
-| `--cublas-period` | CUDA debug: cuBLAS period GEMM (only if built with `CP_ENABLE_CUBLAS`) |
-| `--no-cutlass-fused` | CUDA debug: non-CUTLASS period path |
-| `--batch-size N` | Launch batch. Pearl: col/macro panel size (default 1024; backend may remap). Quantus wgpu/OpenCL: **nonces per launch** (default 1000000). Aliases: `--period-batch`, `--col-period-batch` |
-| `--period-batch N` | Alias for `--batch-size` |
-| `--col-period-batch N` | Alias for `--batch-size` |
-| `--row-period-batch N` | CUDA only: row-period batch (default 32, max 1024) |
-| `--max-nonce N` | Stop after N attempts per job |
-| `--dry-run` | Build proof without submitting |
-| `--verify` | In-process zk-pow jackpot verify before submit (needs vendored `zk-pow`) |
-| `--mock` / `-mock` | Offline: fixed job, mine until first share, verify, exit (implies dry-run). Pearl: zk-pow verify; Quantus: Poseidon2 `hash < target` |
-| `--mock-diff D` | Mock difficulty (higher = longer). Defaults: Pearl **58** (jackpot curve); Quantus **1000000** (`U512::MAX / D`). `--mock-diff` overrides for either. |
-| `--cert-version N` | Force certificate / noise-seed version: `1`/`2` = legacy, `3` = salted (V3). Default **3**. Without this flag, pool `mining.notify` `cert_version` wins when present (1–3); otherwise default 3 |
-| `--prepack MODE` | CPU: `fused` (default), `reuse`, or `separate` matrix prepack |
-| `--simd ISA` | CPU: `auto` (default), `hybrid`, `avx2`, `ssse3` (`sse` alias), `dotprod`, `neon`, `scalar`. Quantus: `hybrid` runs one scalar and one AVX2 Poseidon2 worker per physical core (SMT siblings); `auto` is the best available mode (currently `hybrid`; may select a wider kernel such as AVX-512 in the future); `avx2` forces AVX2 on every thread; any other value runs scalar. Pearl: `hybrid` is the same as `auto` |
-| `--simd-test` | Compare every available CPU SIMD kernel against scalar and exit (Quantus: AVX2 Poseidon2 field ops and hash parity vs scalar) |
-| `--prepack-test` | Check CPU fused and reuse prepack against separate at m=n=8192 (prepacked bytes + full tile XOR) and exit |
+Releases with the Intel NPU backend come as two zips: the main one, and `..._intel_npu_runtime.zip` with the NPU compiler and kernels (about 30 MB). Extract both, then copy everything inside the runtime zip's top folder next to `cppminer.exe`, keeping the `kernels\intel_npu` subfolder:
 
-### OpenCL options
-
-| Flag | Description |
-|------|-------------|
-| `--ocl-platform P` | Restrict device enumeration to platform index `P` |
-| `--ocl-tile MxN[/MmMm]` | Register tile: `4x8` (default), `4x4`, `8x8`, or `8x16` (auto on AMD discrete GPUs). Optional `/64x64` or `/128x128` sets the macro (same as `--ocl-macro`) |
-| `--ocl-macro MxN` | Macro block: `64x64` or `128x128` (default `128x128`, independent of tile) |
-| `--ocl-issue MODE` | GEMM issue: `auto` (default), `broadcast` (B-scalar `mad`), or `packed` (per-C `dot4`) |
-| `--ocl-dot MODE` | Dot backend: `auto` (default; AMD sudot→sdot4→KHR→scalar), `sudot`, `sdot4`, `khr`, `force-khr`, `asm`, or `off` |
-| `--ocl-cpm-type T` | Broadcast accumulate type: `float` (default) or `int` |
-| `--ocl-lds on/off` | Stage A/B panels in `__local` (default `off`) |
-
-`--ocl-tile` sets the GEMM register tile. Jackpot XOR, hashrate counting, and proof layout use the corresponding semantic hash tile. `--ocl-macro` sets the WG macro block (work-group covers one macro); it is independent of the register tile. Examples: `--ocl-tile 4x8 --ocl-macro 64x64` or `--ocl-tile 4x8/64x64`. `--ocl-issue` / `--ocl-dot` / `--ocl-cpm-type` select the nest ([`docs/opencl_issue_shape.md`](docs/opencl_issue_shape.md)). Default **auto** picks the best available accelerated dot, then float **B-scalar broadcast** fallback.
-
-### wgpu options (Pearl)
-
-| Flag | Description |
-|------|-------------|
-| `--wgpu-tile MxN[/MmMm]` | Register tile: `8x8` (default), `4x4`, `4x8`, or `8x16`. Optional `/64x64` or `/128x128` sets the macro (same as `--wgpu-macro`) |
-| `--wgpu-macro MxN` | Macro block: `64x64` or `128x128` (default `128x128`) |
-| `--wgpu-lds on/off` | Stage A/B k-block panels in workgroup memory (needs 2×macro×128 B: 32 KiB at 128, 16 KiB at 64; default `on` for discrete GPUs, `off` for integrated) |
-
-Tile choices match `--ocl-tile` / `--ocl-macro`, including the hash tile used for the jackpot and proof (`4x4` hashes as `4x8`, one work-item per hash tile computing two 4x4 halves). A workgroup covers one macro with one work-item per hash tile (e.g. 256 for 8x8/128, 512 for 4x8/128, 32 for 8x16/64). Smaller tiles use fewer registers per work-item (useful on GPUs with small register files); on a GTX 1070 the default 8x8/128 with LDS is fastest.
-
-### OneDNN options
-
-Intel GPU backend (XeLP / Gen12LP or XeHPG). Requires `-Backend OneDnn` at build time; see [`src/onednn/README.md`](src/onednn/README.md) for gemmstone deps.
-
-| Flag | Description |
-|------|-------------|
-| `--fused-jackpot` | **Fused path:** one gemmstone kernel (IGEMM + wrap-GRF fold + BLAKE3 + in-kernel jackpot compare). No `tile_xor` global readback. |
-| `--onednn-layout NAME` | Device A/B layout: `TN` (default), `TT`, `NT`, `NN`. `T`/`N` = row/column major; C is always N. Env: `CASE5_GEMM_LAYOUT`. Legacy `TNN`/`TTN`/… (3 chars) still accepted. |
-
-**Scan paths**
-
-- **Default (`--no-fused-jackpot`):** Case 5 IGEMM + milestone `tile_xor` flush → separate device jackpot kernel. Higher VRAM traffic (`tile_xor` panel buffer) but simpler judge (OpenCL reference in `kernels/cp_onednn_jackpot.cl`).
-- **`--fused-jackpot`:** Case 5.6 fused kernel — fold, BLAKE3, and target compare in-register; host readback is `found_flag` + packed `(t_rows, t_cols)` only. Lower panel I/O; recommended for production Intel GPU mining.
-
-**Batching:** `--row-period-batch` and `--batch-size` count **hash tiles** on the gemmstone unroll grid (typically 16×16 at production; see startup log `hash tile: MxN logical`). Host syncs after each panel for cancel/progress/share checks. Non-fused panels also size the `tile_xor` GPU buffer (~`row_batch × col_batch × (K/128)` dwords per panel).
-
-```powershell
-# List Intel GPUs, then mine with fused jackpot
-.\cppminer.exe --backend onednn --list-devices
-.\cppminer.exe --backend onednn --fused-jackpot --devices 0 --mock --mock-diff 50
-
-# Default two-kernel path, smaller panels (less VRAM per launch)
-.\cppminer.exe --backend onednn --row-period-batch 16 --batch-size 512 --mock
-
-# Alternate device layouts (GPU prep fuses transpose + noise)
-.\cppminer.exe --backend onednn --onednn-layout TT --mock --mock-diff 50
+```text
+cppminer_<version>_<suffix>\
+  cppminer.exe
+  openvino.dll
+  openvino_intel_npu_plugin.dll            <- from the runtime zip
+  openvino_intel_npu_compiler.dll          <- from the runtime zip
+  openvino_intel_npu_compiler_loader.dll   <- from the runtime zip
+  ...
+  kernels\intel_npu\*.elf                  <- from the runtime zip
 ```
 
-### Scan batching (`--batch-size`)
-
-Host syncs after each batch (cancel / progress / share check). Meaning differs by backend:
-
-**OpenCL — 1D macro slicing**
-
-Each macro block defaults to 128×128 (`--ocl-macro 64x64` for the smaller size). Macros are a 2D grid (`macro_rows × macro_cols`), walked as a flat index `mb`. `--batch-size N` is how many **macro blocks** each kernel launch covers (`CP_MACRO_BATCH_*` in `include/cp_config.h`). Tile / issue flags: [OpenCL options](#opencl-options).
-
-- Default: `1024` (one full macro-row at production `m=n=131072` with 128×128 macros)
-- Max: `1048576` (full matrix: `1024×1024` macros at 128×128; more macros when using 64×64)
-- `--row-period-batch` is ignored on OpenCL
-
-**CUDA — 2D launch window**
-
-Default **CUTLASS fused** path tiles the matrix in **128×128 CTAs** (`CP_CUTLASS_CTA_M/N`). `--row-period-batch` / `--batch-size` count how many of those CTAs to launch per step (clipped to remaining).
-
-`--cublas-period` (debug) uses BzMiner **periods** instead: `PP_ROW_PERIOD=128` × `PP_COL_PERIOD=256` (not the same as the 128×128 CTA).
-
-| Flag | Role | Default | Max |
-|------|------|---------|-----|
-| `--row-period-batch` | Row CTAs (or row periods) per launch | 32 | 1024 |
-| `--batch-size` / `--period-batch` / `--col-period-batch` | Col CTAs (or col periods) per launch | 1024 | 1024 |
-
-CUTLASS fused needs no C buffer; `--cublas-period` sizes a period GEMM / C window.
-
-**OneDNN — 2D hash-tile panels**
-
-Same flags as CUDA row/col batching, but counts **hash tiles** (gemmstone logical unroll grid, e.g. 16×16 → 8192×8192 tiles at `m=n=131072`). Each panel = one gemmstone GEMM launch (+ separate jackpot kernel unless `--fused-jackpot`).
-
-| Flag | Role | Default |
-|------|------|---------|
-| `--row-period-batch` | Hash-tile rows per panel | 256 |
-| `--batch-size` / `--period-batch` / `--col-period-batch` | Hash-tile cols per panel | 256 |
-
-At defaults with 16×16 hash tiles and production dims, one panel covers 256×256 = 65536 hash tiles before host sync. `--row-period-batch` is ignored on OpenCL.
+The NPU also needs Intel's NPU driver. The first start compiles the NPU program, which takes a while; it is cached in `npu_cache\` for later starts. Details: [src/pearl/intel_npu/README.md](src/pearl/intel_npu/README.md).
 
 ## Performance
 
-Hashrate on matrix size `m=n=131072`, `k=4096`, `r=128`. Rates are MAC/s (`docs/hashrate_calculation.md`). Figures are indicative; your results will vary with clocks, drivers, and batch settings.
+Pearl hashrate at the default matrix size. Following pools' convention, one multiply-add (MAC) is counted as one hash (H), TH/s here means 10¹² multiply-adds per second ([how it is counted](docs/hashrate_calculation.md)). Your results depend on clocks, cooling, power limits and drivers. Numbers below are tested on stock settings unless noted; power from HWiNFO64.
 
-### NVIDIA GPU (CUDA)
+### NVIDIA GPU (`cuda`)
+
+| Device | ISA | Hashrate | Power (W) |
+|--------|-----|----------|-----------|
+| GTX 1070 | DP4A | 9.1 TH/s | 150 |
+
+### AMD GPU (`opencl`)
+
+| Device | ISA | Hashrate | Power (W) | Note |
+|--------|-----|----------|-----------|------|
+| Radeon Pro 5500M | DP4A | 5.5 TH/s | 50 | --ocl-double-buff on |
+
+### Intel GPU (`onednn`)
+
+| Device | ISA | Hashrate | Power (W) |
+|--------|-----|----------|-----------|
+| UHD 770 | DP4A | 1.4 TH/s | 13 |
+| Xe-LPG 64EU (Core Ultra 9 275HX) | DP4A | 3.5 TH/s | 14 |
+| ARC B580 | DPAS | 104 TH/s | 200 |
+| ARC A770 | DPAS | 124 TH/s | 205 |
+
+### Other GPU (`opencl`)
+
+| Device | ISA | Tile size | Hashrate |
+|--------|-----|-----------|----------|
+| Intel HD graphics 10EU (Haswell) | Scalar | 4x8 | 25 GH/s |
+| Intel UHD 630 | Scalar | 4x8 | 140 GH/s |
+| Mali-G57 MC2 | DP4A | 4x8 | 115 GH/s |
+
+### Hexagon DSP (`hexagon`)
 
 | Device | Hashrate |
 |--------|----------|
-| GTX 1070 DP4A | ~9.1 TH/s |
+| Hexagon 686 (Snapdragon 480, v66, 2 HVX, 940MHz) | 400 GH/s |
 
-### AMD GPU (OpenCL)
+### Intel NPU (`intel_npu`)
 
 | Device | Hashrate |
 |--------|----------|
-| Radeon Pro 5500M DP4A | ~5.0 TH/s |
+| NPU3720 (Core Ultra 9 275HX, 2 compute tiles) | 800 GH/s |
 
-### Intel GPU (OneDNN)
+### CPU (`cpu`)
 
-| Device | Layout | Hashrate |
-|--------|--------|----------|
-| UHD 770 | TN | ~1.3 TH/s |
-| Xe-LPG 64EU (Core Ultra 9 275HX) | NT | ~3.0 TH/s |
+| Device | Clock Speed (GHz) | ISA | Hashrate | Power (W) | Note |
+|--------|-------------|-----|----------|-----------|------|
+| Celeron G1840 | 2.8 | SSSE3 | 35 GH/s | | |
+| Core i9 9980HK | 2.4 | AVX2 | 490 GH/s | 37 | no turbo |
+| Core i5 12490F | 4.0 | AVX-VNNI | 1.1 TH/s | | |
+| Core i9 12900K | 8P @ 3.2 + 8E @ 2.4 | AVX-VNNI | 1.7 TH/s | 82 | no turbo |
+| Core i9 12900K | 8P @ 4.9 + 8E @ 3.7 | AVX-VNNI | 2.5 TH/s | 250 | |
+| Core Ultra 9 275HX | 8P @ 2.7 + 16E @ 2.1 | AVX-VNNI-INT8 | 2.3 TH/s | 52 | no turbo |
+| Core Ultra 9 275HX | 8P @ 4.3 + 16E @ 3.8 | AVX-VNNI-INT8 | 3.5 TH/s | 125 | |
+| BCM2837 | 1.2 | NEON | 9 GH/s | | rpi3b, m=n=32 |
+| Dimensity 6300 | 2x A76 @ 2.6 + 6x A55 @ 2.0 | NEON DotProd | 160 GH/s | |
 
-### Other GPU (OpenCL)
-| Device | Tile size | Hashrate |
-|--------|-----------|----------|
-| Intel HD graphics 10EU (Haswell) scalar | 4x8 | ~25 GH/s |
-| Intel UHD 630 scalar | 4x8 | ~130 GH/s |
-| Mali-G57 MC2 DP4A | 4x8 | ~100 GH/s |
+## Troubleshooting
 
-### CPU
+- **"unknown option" or the backend is rejected:** your build does not include that backend. Use a release or build that has it (`--backend` list above).
+- **`--list-devices` shows nothing:** install or update the GPU driver. OpenCL and the Intel GPU backend come with the vendor driver.
+- **No hashrate for the first seconds:** each new pool job prepares its matrices first; the hashrate appears once the first scan starts.
+- **Hashrate lower than the table:** close other heavy programs, check that the device is not hitting a power or temperature limit (laptops: plug in and use a performance power plan), and try `--mock` to compare.
+- **The antivirus removes `cppminer.exe`:** antivirus software often flags miners. Add an exception for the folder, or build the miner yourself from this source.
+- **Something else:** open an issue with the miner's console output.
 
-| Device | ISA | Hashrate | Bzminer v25.0.1b2 baseline |
-|--------|-----|----------| ---------------------------|
-| Celeron G1840 @ 2.8GHz | SSSE3 | ~35 GH/s | ~4 GH/s |
-| Core i9 9980HK @ 2.4GHz | AVX2 | ~440 GH/s | ~300 GH/s |
-| Core i5 12490F @ 4.0GHz | AVX-VNNI | ~1.1 TH/s | ~400 GH/s |
-| Core i9 12900K 8P @ 4.9GHz + 8E @ 3.7GHz | AVX-VNNI | ~2.3 TH/s | ~920 GH/s |
-| Dimensity 6300 2x A76 @ 2.6GHz + 6x A55 @ 2.0GHz | NEON DotProd | ~160 GH/s | N/A |
+## Dev fee
 
+CPPminer keeps **1%** of mining for its development. About one matrix scan in every 100 (for Quantus, 1% of the mining time) is mined to the developer's wallet, on LuckyPool or Kryptex, falling back to your own pool if those cannot be reached. Your pool password is never sent to the fee pools. Details: [docs/fee_pools.txt](docs/fee_pools.txt) and [docs/structure.md](docs/structure.md#dev-fee-schedule).
 
-## Vendored proof stack (`third_party/`)
+## Building from source
 
-`cp-proof-ffi` is self-contained under this repo — no external `pearl/` checkout:
+Windows: `powershell -ExecutionPolicy Bypass -File build.ps1 -Backend Cpu,OpenCl` (pick your backends). Linux and macOS: `./build.sh --backend cpu,opencl`. Requirements, all backends and build options: [docs/building.md](docs/building.md). How the code is organized: [docs/structure.md](docs/structure.md).
 
-| Crate | Path | Purpose |
-|-------|------|---------|
-| pearl-blake3 | `third_party/pearl-blake3` | Merkle proof build |
-| zk-pow | `third_party/zk-pow` | Jackpot verify (`--verify`) |
-| plonky2 | `third_party/plonky2` | zk-pow compile dependency |
+## Limitations
+Close sourced miners already extensively optimized Nvidia RTX20-50 and AMD RDNA3/4 GPUs. Competing with them is not the first priority of CPPminer today. The current CUDA backend is optimized for GTX10 (Pascal) GPUs only, which is unsupported in most miners. Support for those GPUs will be introduced in future versions, likely after the FP8 fork.
 
-`build.ps1` / `build.sh` both drive CMake, which runs `cargo build --release` in `rust/cp-proof-ffi/` when `cargo` is available. Artifacts:
-- Windows: `cp_proof_ffi.lib` (linked into the miner) and `cp_proof_ffi.dll` (for `scripts/plain_proof_host.py`)
-- Linux/macOS: `libcp_proof_ffi.a` (linked into the miner) and `libcp_proof_ffi.dylib` / `.so` (for the host bridge)
+## License
 
-If any are missing, copy from the Pearl repo:
-
-```powershell
-Copy-Item -Recurse pearl\pearl-blake3 third_party\pearl-blake3
-Copy-Item -Recurse pearl\zk-pow       third_party\zk-pow
-Copy-Item -Recurse pearl\plonky2      third_party\plonky2
-```
-
-Set `CP_PROOF_FFI` to override the shared library path for Python verify.
-
-## Dev Fee
-
-A transparent **1%** developer fee uses a **tile-debt** schedule on the **same pool**:
-
-- `T` = hash tiles in one full matrix scan for the active backend/layout/dims; CPU/OpenCL use the selected contiguous tile shape; CUDA periodic/CUTLASS may differ).
-- User scans: `debt += tiles` (including cancelled partial scans).
-- When `debt >= 100*T`, reconnect and mine under the developer wallet.
-- Fee scans: `debt -= 100 * tiles`; leave fee mode when `debt < 100*T`.
-- Seed `debt = 50*T` so the first fee cycle is centered in the period.
-
-## Layout
-
-```
-include/          Public headers (pool, mine, worker, fee, …)
-src/common/       Pool, job loop, fee scheduler, shared worker dispatch
-src/cpu/          CPU worker + fused GEMM+XOR
-src/cuda/         CUDA kernels, CUTLASS, CUDA worker adapter
-src/opencl/       OpenCL fused path + kernels
-rust/             cp-proof-ffi (plain_proof Merkle + bincode)
-third_party/      blake3, pearl-blake3, zk-pow, plonky2, opencl (+headers), cutlass (CUDA)
-scripts/          plain_proof_host.py (optional verify)
-```
-
-## Modules
-
-- **cp_pool** — LuckyPool stratum TCP, reader thread, plain_proof submit
-- **cp_fee** — Same-pool 1% tile-debt developer fee (reconnect + authorize)
-- **cp_mine** — Job loop: A/B gen, noise fuse, worker scan, Rust proof build
-- **cp_worker** — Backend selection (`cpu` / `cuda` / `opencl` / `onednn`)
-- **cp_cpu** — Fused GEMM+XOR + host BLAKE3 jackpot
-- **cp_gpu** — CUDA plain_proof path (under `src/cuda/`)
-- **cp_opencl** — OpenCL plain_proof path (under `src/opencl/`)
-- **cp_onednn** — Intel GPU oneDNN/gemmstone path (under `src/onednn/`)
-- **cp_noise** — Matrix generation and pearl noise
+MIT, see [LICENSE](LICENSE). Changes per release: [CHANGELOG.md](CHANGELOG.md).

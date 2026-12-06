@@ -3,7 +3,10 @@
 #define CP_MT_THREADS 256
 #define CP_MT_CV_WORDS 8
 
-inline int d_mt_ilog2_ceil(uint n) {
+/* static: a plain C99 inline has no external definition; the AMD Windows driver
+   declines to inline large helpers (e.g. d_mt_keyed_chunk_roots), and linking then
+   fails with "undefined hidden symbol". */
+static inline int d_mt_ilog2_ceil(uint n) {
     if (n <= 1) {
         return 0;
     }
@@ -14,20 +17,20 @@ inline int d_mt_ilog2_ceil(uint n) {
     return lg;
 }
 
-inline uint d_mt_leaf_word(__local uint* smem, int word, int leaf, int smem_cols) {
+static inline uint d_mt_leaf_word(__local uint* smem, int word, int leaf, int smem_cols) {
     return smem[(size_t)word * (size_t)smem_cols + (size_t)leaf];
 }
 
-inline void d_mt_set_leaf_word(__local uint* smem, int word, int leaf, int smem_cols, uint v) {
+static inline void d_mt_set_leaf_word(__local uint* smem, int word, int leaf, int smem_cols, uint v) {
     smem[(size_t)word * (size_t)smem_cols + (size_t)leaf] = v;
 }
 
-inline void d_mt_load_key_g(__global const uchar *job_key, uint key[8]) {
+static inline void d_mt_load_key_g(__global const uchar *job_key, uint *key) {
     d_b3_key_words_g(job_key, key);
 }
 
-inline void d_mt_parent_cv(const uint key[8], const uint left[8], const uint right[8],
-                           int as_root, uint out[8]) {
+static inline void d_mt_parent_cv(const uint *key, const uint *left, const uint *right,
+                           int as_root, uint *out) {
     uint cv[8];
     for (int i = 0; i < 8; i++) {
         cv[i] = key[i];
@@ -44,7 +47,7 @@ inline void d_mt_parent_cv(const uint key[8], const uint left[8], const uint rig
     }
 }
 
-inline void d_mt_compute_perfect(__local uint* smem, int num_leaves, int smem_cols,
+static inline void d_mt_compute_perfect(__local uint* smem, int num_leaves, int smem_cols,
                                  const uint key[8], int consider_root) {
     const int tid = get_local_id(0);
     for (int level_size = num_leaves; level_size > 1; level_size >>= 1) {
@@ -68,7 +71,7 @@ inline void d_mt_compute_perfect(__local uint* smem, int num_leaves, int smem_co
     }
 }
 
-inline void d_mt_compute_blake(__local uint* smem, int num_leaves, int smem_cols,
+static inline void d_mt_compute_blake(__local uint* smem, int num_leaves, int smem_cols,
                                const uint key[8], int consider_root) {
     const int tid = get_local_id(0);
     int offset = 0;
@@ -149,7 +152,7 @@ inline void d_mt_compute_blake(__local uint* smem, int num_leaves, int smem_cols
     barrier(CLK_LOCAL_MEM_FENCE);
 }
 
-inline void d_mt_store_root_words(__local uint* smem, int smem_cols, __global uchar* roots_out,
+static inline void d_mt_store_root_words(__local uint* smem, int smem_cols, __global uchar* roots_out,
                                   int root_index) {
     const int tid = get_local_id(0);
     if (tid >= CP_MT_CV_WORDS) {
@@ -159,13 +162,18 @@ inline void d_mt_store_root_words(__local uint* smem, int smem_cols, __global uc
     d_b3_store32_g(roots_out + (size_t)root_index * D_B3_OUT + (size_t)tid * 4, w);
 }
 
-__kernel void ocl_keyed_chunk_roots(__global const uchar* mat, ulong raw_len, ulong pad_len,
-                                    __global const uchar* job_key, __global uchar* roots_out,
-                                    int num_chunks) {
-    __local uint smem_leaves[CP_MT_CV_WORDS * CP_MT_THREADS];
+/* group_base: first 256-chunk group this launch covers (0 for the full matrix; the incremental
+ * per-nonce update launches one group). The last-group logic uses the matrix size, not the grid.
+ * fill_end (a multiple of 1024): bytes [0, fill_end) all equal the low byte of fill_word and are not
+ * loaded; byte i >= fill_end is mat[i - fill_end] (zero from raw_len on). fill_end = 0 is the plain
+ * matrix hash. */
+static inline void d_mt_keyed_chunk_roots(__local uint* smem_leaves, __global const uchar* mat, ulong raw_len,
+                                   ulong pad_len, __global const uchar* job_key,
+                                   __global uchar* roots_out, int num_chunks, int group_base,
+                                   ulong fill_end, uint fill_word) {
     const int tid = get_local_id(0);
-    const int bid = get_group_id(0);
-    const int num_grid_blocks = get_num_groups(0);
+    const int bid = group_base + (int)get_group_id(0);
+    const int num_grid_blocks = (num_chunks + CP_MT_THREADS - 1) / CP_MT_THREADS;
     const int is_last_block = (bid == num_grid_blocks - 1);
     const int global_chunk = bid * CP_MT_THREADS + tid;
 
@@ -176,7 +184,12 @@ __kernel void ocl_keyed_chunk_roots(__global const uchar* mat, ulong raw_len, ul
         if (off + (ulong)len > pad_len) {
             len = (int)(pad_len - off);
         }
-        d_b3_keyed_chunk_cv_glob(job_key, (ulong)global_chunk, mat, off, raw_len, len, cv);
+        if (len == D_B3_CHUNK && off + (ulong)D_B3_CHUNK <= fill_end) {
+            d_b3_keyed_chunk_cv_fill(job_key, (ulong)global_chunk, fill_word, cv);
+        } else {
+            d_b3_keyed_chunk_cv_glob(job_key, (ulong)global_chunk, mat, off - fill_end,
+                                     raw_len - fill_end, len, cv);
+        }
         for (int i = 0; i < 8; i++) {
             d_mt_set_leaf_word(smem_leaves, i, tid, CP_MT_THREADS, d_b3_load32_priv(cv + 4 * i));
         }
@@ -209,6 +222,24 @@ __kernel void ocl_keyed_chunk_roots(__global const uchar* mat, ulong raw_len, ul
     }
 
     d_mt_store_root_words(smem_leaves, CP_MT_THREADS, roots_out, bid);
+}
+
+__kernel void ocl_keyed_chunk_roots(__global const uchar* mat, ulong raw_len, ulong pad_len,
+                                    __global const uchar* job_key, __global uchar* roots_out,
+                                    int num_chunks, int group_base) {
+    __local uint smem_leaves[CP_MT_CV_WORDS * CP_MT_THREADS];
+    d_mt_keyed_chunk_roots(smem_leaves, mat, raw_len, pad_len, job_key, roots_out, num_chunks,
+                           group_base, 0, 0u);
+}
+
+/* Constant-signal matrices: see d_mt_keyed_chunk_roots (fill_end % 1024 == 0, fill_end <= raw_len). */
+__kernel void ocl_keyed_chunk_roots_fill(__global const uchar* tail, ulong raw_len, ulong pad_len,
+                                         __global const uchar* job_key, __global uchar* roots_out,
+                                         int num_chunks, int group_base, ulong fill_end,
+                                         uint fill_word) {
+    __local uint smem_leaves[CP_MT_CV_WORDS * CP_MT_THREADS];
+    d_mt_keyed_chunk_roots(smem_leaves, tail, raw_len, pad_len, job_key, roots_out, num_chunks,
+                           group_base, fill_end, fill_word);
 }
 
 __kernel void ocl_compute_blake_mt(__global const uchar* job_key, __global uchar* roots,

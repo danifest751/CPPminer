@@ -16,7 +16,9 @@
 // Issue shape (matches beignet-fix / case36):
 //   !CASE32_PACKED_DOT (scalar / --ocl-issue broadcast): CLBlast GEMMK=0 cpm += aval * bscalar
 //   CASE32_PACKED_DOT (--ocl-issue packed or DPI): per-C case32_dot4
-//   --ocl-cpm-type int (CASE32_CPM_INT): int4 cpm; default float4 mad. CASE32_NO_DPI blocks
+//   --ocl-cpm-type float (default): float4 mad into a cpm panel, flushed to int32 every KR.
+//   --ocl-cpm-type int (CASE32_CPM_INT): int4 mul+add straight into acc (no panel).
+//   --ocl-cpm-type mad24 (CASE32_GCN_MAD24): scalar mad24 straight into acc. CASE32_NO_DPI blocks
 //   auto-enabling KHR DPI when the host requests the scalar cpm nest.
 
 #ifndef MR
@@ -94,9 +96,10 @@
 #endif
 /* Register double-buffered k-group loop (coalesced, non-LDS path only; needs an even
    KGROUPS and the flat kb/kg stride, i.e. MACRO_KB_BLOCK_A == KGROUPS*MACRO_KG_STRIP_A).
-   -DCASE32_PIPELINE=0 restores the plain load-then-dot loop. */
+   Off by default (--ocl-double-buff on sets -DCASE32_PIPELINE=1): the second register set
+   raises VGPR pressure and can spill or lose occupancy on some devices. */
 #ifndef CASE32_PIPELINE
-#define CASE32_PIPELINE 1
+#define CASE32_PIPELINE 0
 #endif
 #if CASE32_PIPELINE && (!defined(CASE32_COALESCE) || CASE32_USE_LDS || (KGROUPS % 2) != 0)
 #undef CASE32_PIPELINE
@@ -217,10 +220,26 @@ inline bool digest_beats_target(const uint digest[8], __global const uint *bound
 #if defined(CASE32_USE_ASM_DOT) || defined(CASE32_USE_BUILTIN_SDOT4) || \
         defined(CASE32_USE_BUILTIN_SUDOT4) || \
         defined(CASE32_USE_DOT) || defined(CASE32_INT_DOT) || \
-        defined(CASE32_FORCE_PACKED)
+        defined(CASE32_FORCE_PACKED) || defined(CASE32_GCN_MAD24)
 #define CASE32_PACKED_DOT 1
 #else
 #define CASE32_PACKED_DOT 0
+#endif
+/* Separate cpm panel (zeroed and flushed into acc every KR): float broadcast only. The int
+   broadcast nest accumulates straight into acc (int32 wraps identically), saving MR*NR
+   live registers and the per-KR zero/flush. */
+#if !CASE32_PACKED_DOT && !CASE32_CPM_INT
+#define CASE32_CPM_PANEL 1
+#else
+#define CASE32_CPM_PANEL 0
+#endif
+
+/* CASE32_UNSIGNED (constant-64 mining: every operand byte is in [1, 127]): the dot instructions that
+   take a sign mode per operand run as u8 x u8 (KHR dot_acc_sat on uchar4, RDNA3 sudot4 with unsigned
+   flags). Same results; Intel Xe2 draws less power for u8 matrix products. The other paths (gfx9 sdot4,
+   v_dot4c, the scalar and cpm nests) keep their signed form, which gives the same values on [1, 127]. */
+#ifndef CASE32_UNSIGNED
+#define CASE32_UNSIGNED 0
 #endif
 
 inline int case32_dot4(int acc, int a_pack, int b_pack) {
@@ -232,11 +251,19 @@ inline int case32_dot4(int acc, int a_pack, int b_pack) {
      * sudot4 with both operands marked signed. The older sdot4 and v_dot4c
      * forms need dot1-insts, which gfx11 does not have, so on a Radeon 780M
      * the accelerated path fell through to the scalar 4x MAC nest. */
+#if CASE32_UNSIGNED
+    return __builtin_amdgcn_sudot4(false, a_pack, false, b_pack, acc, false);
+#else
     return __builtin_amdgcn_sudot4(true, a_pack, true, b_pack, acc, false);
+#endif
 #elif defined(CASE32_USE_BUILTIN_SDOT4)
     return __builtin_amdgcn_sdot4(a_pack, b_pack, acc, false);
 #elif defined(CASE32_USE_DOT)
+#if CASE32_UNSIGNED
+    return (int)dot_acc_sat(as_uchar4(a_pack), as_uchar4(b_pack), (uint)acc);
+#else
     return dot_acc_sat(as_char4(a_pack), as_char4(b_pack), acc);
+#endif
 #else
     char4 a = as_char4(a_pack);
     char4 b = as_char4(b_pack);
@@ -330,11 +357,132 @@ inline void case32_cpm_flush(__private int *acc, __private const cpm_vec *cpm) {
         }
     }
 }
+
+#if CASE32_CPM_INT
+/* Same broadcast issue as case32_cpm_kgroup, accumulated straight into acc: lane l of
+   cpm[j * CPM_COLVEC + mi] is acc[j * MR + mi * VWM + l]. Keep the int4 CASE32_CPM_MAD form:
+   the AMD compiler turns that chain into v_dot4 on gfx1012 (5500M: 5.1 TMAC/s with
+   --ocl-dot off), while the same math as scalar acc[] += a * b stays at ~1.0 TMAC/s. */
+static inline void case32_cpm_kgroup_direct(__private int *acc, __private const int *a_pack,
+                                            __private const int *b_pack) {
+    char4 ar[MR];
+    char4 br[NR];
+    #pragma unroll
+    for (int i = 0; i < MR; ++i) {
+        ar[i] = as_char4(a_pack[i]);
+    }
+    #pragma unroll
+    for (int j = 0; j < NR; ++j) {
+        br[j] = as_char4(b_pack[j]);
+    }
+    #pragma unroll
+    for (int k = 0; k < RANK; ++k) {
+        #pragma unroll
+        for (int mi = 0; mi < CPM_COLVEC; ++mi) {
+            const cpm_vec aval = case32_apm(ar, mi * VWM, k);
+            #pragma unroll
+            for (int j = 0; j < NR; ++j) {
+                const int base = j * MR + mi * VWM;
+                int4 c = (int4)(acc[base + 0], acc[base + 1], acc[base + 2], acc[base + 3]);
+                c = CASE32_CPM_MAD(aval, case32_char_lane(br[j], k), c);
+                acc[base + 0] = c.s0;
+                acc[base + 1] = c.s1;
+                acc[base + 2] = c.s2;
+                acc[base + 3] = c.s3;
+            }
+        }
+    }
+}
+
+/* acc is updated on every MAC here, so every loop over acc must unroll or a rolled
+   dynamic index sends the whole array to scratch (see the GCN note below). */
+#define CASE32_ACC_UNROLL _Pragma("unroll")
+#endif
 #endif
 
-inline void case32_accum_kgroup(__private int *acc, __private cpm_vec *cpm,
-                                __private const int *a_pack, __private const int *b_pack) {
-#if CASE32_PACKED_DOT
+#if defined(CASE32_GCN_MAD24)
+/* AMD GPUs without int8 dot instructions (GCN gfx8 Polaris/Fiji/Tonga, gfx900 Vega 10,
+   gfx1010 RDNA1). The best they do is one v_mad_i32_i24 per MAC, so accumulate straight
+   into the int32 tile (no float cpm panel: cpm + acc = 2x MR*NR registers spilled to
+   scratch on gfx803 at 8x16) and unpack the int8 operands one k at a time, MR + NR
+   v_bfe_i32 per MR*NR mads (~19% at 8x16), keeping ~MR*NR + 3*(MR+NR) VGPRs live. */
+/* Byte k of a packed int8 quad, sign-extended. With a run-time k (rolled loop) clang's
+   AMDGPU backend emits v_lshrrev + v_bfe_i32 for the portable form; the builtin is a
+   single v_bfe_i32 with a register offset. */
+#if defined(__AMDGCN__) && defined(__has_builtin)
+#if __has_builtin(__builtin_amdgcn_sbfe)
+#define CASE32_GCN_BYTE(x, k) __builtin_amdgcn_sbfe((x), (uint)(8 * (k)), 8u)
+#endif
+#endif
+#ifndef CASE32_GCN_BYTE
+#define CASE32_GCN_BYTE(x, k) ((int)(char)((x) >> (8 * (k))))
+#endif
+/* One MAC. mad24() is the 24-bit multiply-add, native v_mad_i32_i24 in AMD drivers.
+   The plain form relies on the compiler proving the operands fit in 24 bits: upstream
+   clang does, but the AMD Windows driver for Polaris emitted the quarter-rate 32-bit
+   multiply (313 GMAC/s on an RX 580 vs 1.49 TMAC/s for the float cpm nest).
+   -DCASE32_GCN_PLAIN_MUL selects the plain form (offline clang -nogpulib analysis,
+   where mad24 is an unresolved library call). */
+#if defined(CASE32_GCN_PLAIN_MUL)
+#define CASE32_GCN_MAC(a, b, c) ((c) + (a) * (b))
+#else
+#define CASE32_GCN_MAC(a, b, c) mad24((a), (b), (c))
+#endif
+
+/* The GCN nest updates acc[] on every MAC, so acc[] must live in registers. The AMD
+   Windows driver for Polaris leaves the 128-iteration zero/XOR loops over acc[] rolled;
+   their dynamic index sends the whole array to scratch (CL_KERNEL_PRIVATE_MEM_SIZE
+   576 B = acc 512 + msg 64) and every MAC becomes a scratch read-modify-write: 313
+   GMAC/s on an RX 580 vs 1.49 TMAC/s for the float cpm nest, which only flushes into
+   acc[] once per KR. Unroll those loops on this path. */
+#define CASE32_ACC_UNROLL _Pragma("unroll")
+
+/* static: a plain C99 inline has no external definition; when the AMD Windows driver
+   declines to inline it (mad24 library call), linking fails with "undefined hidden
+   symbol: case32_gcn_kgroup". */
+static inline void case32_gcn_kgroup(__private int *acc, __private const int *a_pack,
+                                     __private const int *b_pack) {
+/* k-loop unroll. RX 580 (AMD Windows driver, 8k, with the register double-buffered
+   k-group loop): rolled 2.17 vs unrolled 2.10 TMAC/s, both with acc[] in registers
+   (full pool size: 1.9 vs 1.38 for the float cpm nest).
+   Upstream clang without __builtin_amdgcn_sbfe prefers 4 (780M forced: 2.32 vs 1.39);
+   CP_OCL_GCN_KUNROLL overrides. */
+#ifndef CASE32_GCN_KUNROLL
+#define CASE32_GCN_KUNROLL 1
+#endif
+    #pragma unroll CASE32_GCN_KUNROLL
+    for (int k = 0; k < RANK; ++k) {
+        int av[MR];
+        int bv[NR];
+        #pragma unroll
+        for (int i = 0; i < MR; ++i) {
+            av[i] = CASE32_GCN_BYTE(a_pack[i], k);
+        }
+        #pragma unroll
+        for (int j = 0; j < NR; ++j) {
+            bv[j] = CASE32_GCN_BYTE(b_pack[j], k);
+        }
+        #pragma unroll
+        for (int j = 0; j < NR; ++j) {
+            #pragma unroll
+            for (int i = 0; i < MR; ++i) {
+                acc[j * MR + i] = CASE32_GCN_MAC(av[i], bv[j], acc[j * MR + i]);
+            }
+        }
+    }
+}
+#endif
+#ifndef CASE32_ACC_UNROLL
+#define CASE32_ACC_UNROLL
+#endif
+
+static inline void case32_accum_kgroup(__private int *acc, __private cpm_vec *cpm,
+                                       __private const int *a_pack,
+                                       __private const int *b_pack) {
+#if defined(CASE32_GCN_MAD24)
+    (void)cpm;
+    case32_gcn_kgroup(acc, a_pack, b_pack);
+#elif CASE32_PACKED_DOT
     (void)cpm;
     #pragma unroll
     for (int j = 0; j < NR; ++j) {
@@ -345,6 +493,9 @@ inline void case32_accum_kgroup(__private int *acc, __private cpm_vec *cpm,
             acc[base + i] = case32_dot4(acc[base + i], a_pack[i], b0);
         }
     }
+#elif CASE32_CPM_INT
+    (void)cpm;
+    case32_cpm_kgroup_direct(acc, a_pack, b_pack);
 #else
     (void)acc;
     case32_cpm_kgroup(cpm, a_pack, b_pack);
@@ -496,10 +647,11 @@ __kernel void case33_macro_gemm_xor(__global const char *a_pre, __global const c
         const int tc = hash_tc * HASH_REG_TILES_N + reg_half;
         const int tc_global = tc0 + tc;
         int acc[NR * MR];
+        CASE32_ACC_UNROLL
         for (int i = 0; i < NR * MR; ++i) {
             acc[i] = 0;
         }
-#if !CASE32_PACKED_DOT
+#if CASE32_CPM_PANEL
         cpm_vec cpm[CPM_NVEC];
 #endif
 #if CASE32_PIPELINE
@@ -525,7 +677,7 @@ __kernel void case33_macro_gemm_xor(__global const char *a_pre, __global const c
 #endif
         int ms = 0;
         for (int kb = 0; kb < blocks_k; ++kb) {
-#if !CASE32_PACKED_DOT
+#if CASE32_CPM_PANEL
         case32_cpm_zero(cpm);
 #endif
 #if defined(CASE32_COALESCE)
@@ -569,7 +721,7 @@ __kernel void case33_macro_gemm_xor(__global const char *a_pre, __global const c
                     for (int j = 0; j < NR; ++j) {
                         b_pack[j] = as_int(vload4(0, b_kg + (size_t)j * RANK));
                     }
-#if CASE32_PACKED_DOT
+#if !CASE32_CPM_PANEL
                     case32_accum_kgroup(acc, (__private cpm_vec *)0, a_pack, b_pack);
 #else
                     case32_accum_kgroup(acc, cpm, a_pack, b_pack);
@@ -588,14 +740,14 @@ __kernel void case33_macro_gemm_xor(__global const char *a_pre, __global const c
             const int kg_n2 = (kg_flat + 2 <= kg_last) ? (kg_flat + 2) : kg_last;
             case32_load_a_pack(a_p1, a_run + (size_t)kg_n1 * (size_t)MACRO_KG_STRIP_A);
             case32_load_b_pack(b_p1, b_run + (size_t)kg_n1 * (size_t)MACRO_KG_STRIP_B);
-#if CASE32_PACKED_DOT
+#if !CASE32_CPM_PANEL
             case32_accum_kgroup(acc, (__private cpm_vec *)0, a_p0, b_p0);
 #else
             case32_accum_kgroup(acc, cpm, a_p0, b_p0);
 #endif
             case32_load_a_pack(a_p0, a_run + (size_t)kg_n2 * (size_t)MACRO_KG_STRIP_A);
             case32_load_b_pack(b_p0, b_run + (size_t)kg_n2 * (size_t)MACRO_KG_STRIP_B);
-#if CASE32_PACKED_DOT
+#if !CASE32_CPM_PANEL
             case32_accum_kgroup(acc, (__private cpm_vec *)0, a_p1, b_p1);
 #else
             case32_accum_kgroup(acc, cpm, a_p1, b_p1);
@@ -615,7 +767,7 @@ __kernel void case33_macro_gemm_xor(__global const char *a_pre, __global const c
             int b_pack[NR];
             case32_load_a_pack(a_pack, a_kg);
             case32_load_b_pack(b_pack, b_kg);
-#if CASE32_PACKED_DOT
+#if !CASE32_CPM_PANEL
             case32_accum_kgroup(acc, (__private cpm_vec *)0, a_pack, b_pack);
 #else
             case32_accum_kgroup(acc, cpm, a_pack, b_pack);
@@ -638,19 +790,20 @@ __kernel void case33_macro_gemm_xor(__global const char *a_pre, __global const c
             int b_pack[NR];
             case32_load_a_pack(a_pack, a_kg);
             case32_load_b_pack(b_pack, b_kg);
-#if CASE32_PACKED_DOT
+#if !CASE32_CPM_PANEL
             case32_accum_kgroup(acc, (__private cpm_vec *)0, a_pack, b_pack);
 #else
             case32_accum_kgroup(acc, cpm, a_pack, b_pack);
 #endif
         }
 #endif
-#if !CASE32_PACKED_DOT
+#if CASE32_CPM_PANEL
         case32_cpm_flush(acc, cpm);
 #endif
         /* One milestone per KR panel (KR == R_RANK). Cumulative acc across kb. */
         uint x = 0u;
         if (tr_in_slice < micro_m_count) {
+            CASE32_ACC_UNROLL
             for (int i = 0; i < NR * MR; ++i) {
                 x ^= as_uint(acc[i]);
             }

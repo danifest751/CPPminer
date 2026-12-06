@@ -8,6 +8,7 @@
 #   ./build.sh --backend cuda --cuda-arch 61
 #   ./build.sh --backend cpu,opencl
 #   ./build.sh --backend cpu,wgpu
+#   ./build.sh --backend cpu,hexagon   (Termux on Snapdragon; DSP library: src/pearl/hexagon/dsp)
 #   ./build.sh --backend cpu,cuda,opencl --cuda-arch 75
 #   ./build.sh --backend cuda --enable-cublas
 #
@@ -53,7 +54,7 @@ while [[ $# -gt 0 ]]; do
             echo "Usage: $0 [OPTIONS]"
             echo ""
             echo "Options:"
-            echo "  --backend CPU[,CUDA[,OpenCl[,OneDnn[,wgpu]]]]  Backends to build (default: cpu)"
+            echo "  --backend CPU[,CUDA[,OpenCl[,OneDnn[,wgpu[,hexagon]]]]]  Backends to build (default: cpu)"
             echo "  --cuda-arch ARCH               CUDA compute arch e.g. 75, 86 (default: auto)"
             echo "  --enable-cublas                Link cuBLAS (requires CUDA)"
             echo "  --help, -h                     Show this help"
@@ -71,6 +72,7 @@ ENABLE_CUDA=0
 ENABLE_OPENCL=0
 ENABLE_ONEDNN=0
 ENABLE_WGPU=0
+ENABLE_HEXAGON=0
 for b in "${BACKENDS[@]}"; do
     case "$b" in
         cpu)    ENABLE_CPU=1 ;;
@@ -78,8 +80,9 @@ for b in "${BACKENDS[@]}"; do
         opencl) ENABLE_OPENCL=1 ;;
         onednn) ENABLE_ONEDNN=1 ;;
         wgpu)   ENABLE_WGPU=1 ;;
+        hexagon) ENABLE_HEXAGON=1 ;;
         *)
-            echo "Unknown backend: $b (valid: cpu, cuda, opencl, onednn, wgpu)" >&2
+            echo "Unknown backend: $b (valid: cpu, cuda, opencl, onednn, wgpu, hexagon)" >&2
             exit 1
             ;;
     esac
@@ -91,8 +94,8 @@ fi
 if (( ENABLE_CUBLAS && ENABLE_CUDA == 0 )); then
     echo "--enable-cublas requires --backend cuda" >&2; exit 1
 fi
-if (( ENABLE_CPU == 0 && ENABLE_CUDA == 0 && ENABLE_OPENCL == 0 && ENABLE_ONEDNN == 0 && ENABLE_WGPU == 0 )); then
-    echo "Enable at least one backend: --backend cpu,cuda,opencl,onednn,wgpu" >&2; exit 1
+if (( ENABLE_CPU == 0 && ENABLE_CUDA == 0 && ENABLE_OPENCL == 0 && ENABLE_ONEDNN == 0 && ENABLE_WGPU == 0 && ENABLE_HEXAGON == 0 )); then
+    echo "Enable at least one backend: --backend cpu,cuda,opencl,onednn,wgpu,hexagon" >&2; exit 1
 fi
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
@@ -138,7 +141,13 @@ ensure_blake3() {
 
 ensure_onednn_deps() {
     local onednn_dir="${PROJECT_ROOT}/src/onednn"
-    local kernel_db="${PROJECT_ROOT}/third_party/onednn-src/src/gpu/intel/gemm/jit/selector/db/kernel.db"
+    local kernel_db="${onednn_dir}/third_party/gemmstone/selector/db/kernel.db"
+    if [[ "$OSTYPE" != msys* && "$OSTYPE" != cygwin* ]]; then
+        # Idempotent: clones the case5 oneDNN fork once, then syncs the vendored copy on every build.
+        (cd "${onednn_dir}" && sh prepare_onednn_deps.sh) || fail "prepare_onednn_deps.sh failed"
+        [[ -f "${kernel_db}" ]] || fail "OneDNN deps missing after prepare script"
+        return
+    fi
     if [[ -f "${kernel_db}" ]]; then
         log "oneDNN/gemmstone deps already present"
         return
@@ -148,7 +157,8 @@ ensure_onednn_deps() {
         (cd "${onednn_dir}" && cmd /c prepare_onednn_deps.bat) \
             || fail "prepare_onednn_deps.bat failed"
     else
-        fail "OneDNN backend on Unix: vendor deps via src/onednn/prepare_onednn_deps.bat (Wine) or set ONEDNN_SRC"
+        (cd "${onednn_dir}" && sh prepare_onednn_deps.sh) \
+            || fail "prepare_onednn_deps.sh failed"
     fi
     [[ -f "${kernel_db}" ]] || fail "OneDNN deps missing after prepare script"
 }
@@ -215,10 +225,12 @@ ensure_cutlass() {
 
 # ── Auto-detect CUDA root ────────────────────────────────────────────────────
 find_cuda_root() {
+    # CUDA_HOME first so an explicit choice wins; ":-" keeps `set -u` quiet
+    # when it is not exported (the usual case outside CUDA docker images).
     local candidates=(
+        "${CUDA_HOME:-}"
         "/usr/local/cuda"
         "/usr/local/cuda-"*
-        "${CUDA_HOME}"
     )
     local c
     for c in "${candidates[@]}"; do
@@ -244,11 +256,14 @@ detect_cuda_arch() {
     if [[ -n "$CUDA_ARCH" ]]; then
         echo "$CUDA_ARCH"; return
     fi
+    # Every installed GPU's arch ("75;120" on a mixed rig): a GPU without its own arch in the
+    # build runs JIT-compiled PTX of another arch, with that arch's kernel tuning.
     if command -v nvidia-smi &>/dev/null; then
-        local cap
-        cap=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -n1)
-        if [[ "$cap" =~ ([0-9]+)\.([0-9]+) ]]; then
-            echo "${BASH_REMATCH[1]}${BASH_REMATCH[2]}"; return
+        local archs
+        archs=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null |
+                sed -n 's/^ *\([0-9][0-9]*\)\.\([0-9][0-9]*\).*/\1\2/p' | sort -n -u | paste -sd';' -)
+        if [[ -n "$archs" ]]; then
+            echo "$archs"; return
         fi
     fi
     echo "75"  # conservative default
@@ -294,7 +309,7 @@ find_cmake() {
 }
 
 # ── Main ──────────────────────────────────────────────────────────────────────
-log "Backends: CPU=${ENABLE_CPU} CUDA=${ENABLE_CUDA} OpenCL=${ENABLE_OPENCL} OneDNN=${ENABLE_ONEDNN} WGPU=${ENABLE_WGPU} CUBLAS=${ENABLE_CUBLAS}"
+log "Backends: CPU=${ENABLE_CPU} CUDA=${ENABLE_CUDA} OpenCL=${ENABLE_OPENCL} OneDNN=${ENABLE_ONEDNN} WGPU=${ENABLE_WGPU} HEXAGON=${ENABLE_HEXAGON} CUBLAS=${ENABLE_CUBLAS}"
 
 ensure_blake3
 
@@ -342,6 +357,7 @@ if [[ -n "$CMAKE_EXE" ]]; then
         -DCP_ENABLE_OPENCL=$(( ENABLE_OPENCL ? 1 : 0 ))
         -DCP_ENABLE_ONEDNN=$(( ENABLE_ONEDNN ? 1 : 0 ))
         -DCP_ENABLE_WGPU=$(( ENABLE_WGPU ? 1 : 0 ))
+        -DCP_ENABLE_HEXAGON=$(( ENABLE_HEXAGON ? 1 : 0 ))
         -DCP_ENABLE_CUBLAS=$(( ENABLE_CUBLAS ? 1 : 0 ))
     )
 
@@ -392,14 +408,30 @@ if [[ -n "$CMAKE_EXE" ]]; then
     if (( ENABLE_WGPU )); then
         exe_dir=$(dirname "$exe")
         for runtime in \
-            cp_wgpu_ffi.dll cp_pearl_wgpu_ffi.dll \
-            libcp_wgpu_ffi.so libcp_pearl_wgpu_ffi.so \
-            libcp_wgpu_ffi.dylib libcp_pearl_wgpu_ffi.dylib; do
+            cp_quantus_wgpu_ffi.dll cp_pearl_wgpu_ffi.dll \
+            libcp_quantus_wgpu_ffi.so libcp_pearl_wgpu_ffi.so \
+            libcp_quantus_wgpu_ffi.dylib libcp_pearl_wgpu_ffi.dylib; do
             if [[ -f "${exe_dir}/${runtime}" ]]; then
                 cp -f "${exe_dir}/${runtime}" "${PROJECT_ROOT}/${runtime}"
                 log "Copied ${runtime} next to ${cp_out_name}"
             fi
         done
+    fi
+    # OpenCL kernels are compiled at run time from <exe dir>/kernels.
+    if (( ENABLE_OPENCL || ENABLE_ONEDNN )); then
+        mkdir -p "${PROJECT_ROOT}/kernels"
+        for k in \
+            src/opencl/kernels/case33_gemm_xor.cl \
+            src/opencl/kernels/cp_ocl_blake3.cl \
+            src/opencl/kernels/cp_ocl_merkle.cl \
+            src/opencl/kernels/cp_ocl_prep.cl \
+            src/opencl/kernels/cp_onednn_jackpot.cl \
+            src/qpow/opencl/kernels/qpow_mining.cl; do
+            if [[ -f "${PROJECT_ROOT}/${k}" ]]; then
+                cp -f "${PROJECT_ROOT}/${k}" "${PROJECT_ROOT}/kernels/"
+            fi
+        done
+        log "Copied OpenCL kernels to ${PROJECT_ROOT}/kernels"
     fi
     log "Done: ${PROJECT_ROOT}/${cp_out_name}"
 else

@@ -14,8 +14,18 @@ int cp_pool_connect(const char* host, int port);
 void cp_pool_disconnect(void);
 int cp_pool_socket(void);
 
+/* mining.authorize with wallet/worker/agent (LuckyPool), plus "password"
+ * (custom difficulty "d=N" on Kryptex) and "type":"v2" (Kryptex gzip stratum
+ * offer). Clears the gzip flag; the reader sets it from the response. */
 int cp_pool_send_authorize(int msg_id, const char* wallet,
-                           const char* worker, const char* agent);
+                           const char* worker, const char* agent,
+                           const char* password);
+/* Reader-side: pool line with the pending authorize id → parse "type":"v2".
+ * Returns 1 if the line was the authorize response (handled). */
+int cp_pool_on_authorize_response(const char* line);
+/* Nonzero once the last mining.authorize response carried "type":"v2" (Kryptex gzip
+ * stratum): plain_proof must then be submitted gzip-compressed. Thread-safe. */
+int cp_pool_proof_gzip(void);
 int cp_pool_send_plain_proof_submit(int sock, int msg_id, const char* job_id,
                                     const char* plain_b64, double hs);
 
@@ -30,9 +40,23 @@ int cp_pool_recv_one(char* out, size_t out_cap, int timeout_ms);
 int cp_pool_wait_line(char* out, size_t out_cap, int timeout_ms);
 int cp_pool_conn_lost(void);
 
-void cp_pool_set_submit_inflight(int on);
-void cp_pool_log_share_submit_outcome(void);
+/* A job arrived on this connection: ends the first-job deadline. Reader thread. */
+void cp_pool_note_job(void);
+/* Start the first-job deadline (Quantus: login reply without an embedded job). */
+void cp_pool_expect_job(void);
+/* Difficulty of a mining.set_difficulty line ("params":[D] or "params":D, any
+ * whitespace); 0 if absent or not a positive number. */
+double cp_pool_parse_difficulty(const char* line);
 
+/* Wait for the pool's reply to submit msg_id (call before sending); the connection is
+ * treated as lost when a tracked submit has no reply for 60 s. Untrack after a failed send. */
+void cp_pool_track_submit(int msg_id);
+void cp_pool_untrack_submit(int msg_id);
+void cp_pool_log_share_submit_outcome(int msg_id);
+
+/* Job fields of a mining.notify (cp_pool_notify.cpp). 0 without a header string, and with a
+ * logged reason without a job id that fits job_id, or with a cert_version other than 1..3
+ * (unless --cert-version is forced). The target is copied as sent; callers check it. */
 int cp_pool_parse_notify(const char* json,
                          char* job_id, int job_len,
                          char* header_hex, int header_len,

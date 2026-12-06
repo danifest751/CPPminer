@@ -1,6 +1,6 @@
 # Plain proof: noise and proof dependency chains
 
-This document describes how CPminer derives **pearl noise** for mining scans and what data is required to build a **plain_proof** share. It mirrors the reference logic in `src/common/cp_noise.c` and `rust/cp-proof-ffi` (zk-pow–compatible).
+This document describes how CPPminer derives **pearl noise** for mining scans and what data is required to build a **plain_proof** share. It mirrors the reference logic in `src/common/cp_noise.c` and `rust/cp-proof-ffi` (zk-pow–compatible).
 
 Production dimensions (unless `--m`/`--n`): `m = n = 131072`, `k = 4096`, `rank r = 256`.
 
@@ -29,15 +29,15 @@ Signal matrices are the **unnoised** A and B^T the miner used for the attempt (n
 
 Each entry must be in `[-64, 63]` (same range zk-pow uses for random matrix generation). Zero is valid.
 
-**How CPminer fills them:**
+**How CPPminer fills them:**
 
 | Backend | Signal A / B^T source | Proof on share |
 |---------|------------------------|----------------|
 | **CUDA** (default) | Zero signal `B^T`; GPU random A per attempt; B-side noise cached per job | D2H `d_A_sig` only; host `h_BpT_global` stays zeros |
-| **CPU** (default) | Zero signal `B^T`; sparse random A per attempt (`pearl_perturb_random_a_one_per_col` — one write per column from **CSPRNG**, not header/nonce) | No host B^T (`cp_proof_build(bt = NULL)`, zero-B sub-roots cached per job), sparse `h_Ap_global` |
+| **CPU** (default) | Zero signal `B^T`; A zeroed at launch, one random row written per attempt (`pearl_fill_random_a_row`, seeded from **CSPRNG**, not header/nonce) | No host B^T (`cp_proof_build(bt = NULL)`, zero-B sub-roots cached per job), sparse `h_Ap_global` |
 | **OpenCL** (default) | Same zero-B strategy; A seed from **CSPRNG** (`cp_random_bytes`) into GPU `ocl_gen_random_matrix` | `cp_proof_build_witness`: D2H A sub-roots + tile blocks of `d_A_sig_`; B^T from zero sub-roots cached per job; no host A/B matrices |
 
-The zk-pow reference miner (`third_party/zk-pow/src/ffi/mine.rs`) also uses independent random A/B per attempt. `pearl_generate_ab()` is a **CPminer CPU convenience**, not a protocol rule.
+The zk-pow reference miner (`third_party/zk-pow/src/ffi/mine.rs`) also uses independent random A/B per attempt. `pearl_generate_ab()` is a **CPPminer CPU convenience**, not a protocol rule.
 
 ### Signal matrix hashes
 
@@ -55,7 +55,7 @@ b_noise_seed = BLAKE3(job_key || hash_b)
 a_noise_seed = BLAKE3(b_noise_seed || hash_a)
 ```
 
-In zk-pow notation: `(b_noise_seed, a_noise_seed)` is the **commitment hash** pair. MoE jobs replace `hash_a` with `hash_activations` (routing-dependent); CPminer’s plain path uses the standard chain above.
+In zk-pow notation: `(b_noise_seed, a_noise_seed)` is the **commitment hash** pair. MoE jobs replace `hash_a` with `hash_activations` (routing-dependent); CPPminer’s plain path uses the standard chain above.
 
 **Implication:** `E_AL`, `E_AR`, `E_BL`, and `E_BR` are **not** functions of `job_key` alone. They depend on `job_key` **and** the committed signal matrices (via `hash_a` / `hash_b`). A new random A (CUDA) or a new `ab_seed` (CPU) → new hashes → new noise.
 
@@ -79,7 +79,7 @@ Jackpot verification recomputes the same noise from **proof strips + job_key** (
 
 ### Fixed labels and constants
 
-| Constant | CPminer (`cp_noise.c`) | Role |
+| Constant | CPPminer (`cp_noise.c`) | Role |
 |----------|--------------------------|------|
 | `PEARL_SEED_LABEL_A` | `"A_tensor"` (32-byte padded) | Domain separator for A-side noise PRF |
 | `PEARL_SEED_LABEL_B` | `"B_tensor"` | Domain separator for B-side noise PRF |
@@ -88,7 +88,7 @@ Jackpot verification recomputes the same noise from **proof strips + job_key** (
 | `k` | `4096` | Dot-product length |
 | `rank` | `256` | Width of uniform blocks; inner-hash period |
 
-Vendored `third_party/zk-pow` uses `ZERO_POINT_TRANSLATION = 32` (`[-32, 31]` uniform range). CPminer and CUDA use `ZERO_PT = 16`. Pool verify must use the same convention as the miner.
+Vendored `third_party/zk-pow` uses `ZERO_POINT_TRANSLATION = 32` (`[-32, 31]` uniform range). CPPminer and CUDA use `ZERO_PT = 16`. Pool verify must use the same convention as the miner.
 
 `ZERO_PT` is **not** in `MiningConfiguration`; it is a hardcoded implementation constant.
 
@@ -165,7 +165,7 @@ noisy[l] = (int8_t)((int32_t)signal[l] + (int32_t)noise[l]);
 
 (`pearl_fuse_noise_row_a` / `_b`.)
 
-### Value ranges (CPminer `ZERO_PT = 16`)
+### Value ranges (CPPminer `ZERO_PT = 16`)
 
 | Quantity | Range |
 |----------|--------|
@@ -181,7 +181,7 @@ Protocol MMA type is `Int7xInt7ToInt32` (7-bit signed operands in the proof); sc
 
 Noise sampling is fixed by the protocol (`ZERO_PT`, `RANGE_MASK`, permutation structure) — miners cannot widen or narrow it via `MiningConfiguration`.
 
-**Noisy operand magnitudes** (CPminer `ZERO_PT = 16`):
+**Noisy operand magnitudes** (CPPminer `ZERO_PT = 16`):
 
 | Matrix | Signal | Noise (typical) | Noisy (signal + noise) |
 |--------|--------|-----------------|-------------------------|
@@ -254,7 +254,7 @@ Proof building (`cp_proof_build` / `build_plain_proof_b64` in `rust/cp-proof-ffi
 | `bt` | Full **signal** B^T, row-major `int8[n×k]` |
 | `m`, `n`, `k`, `rank` | Dimensions (`PlainProof` metadata) |
 | `t_rows`, `t_cols` | Tile anchor from jackpot hit |
-| `tile_layout` | `0` scattered, `1` contiguous 8×16, `2` CUTLASS, `3` contiguous 8×8, `4` contiguous 4×8 |
+| `tile_layout` | `0` scattered, `1` contiguous 8×16, `2` CUTLASS, `3` contiguous 8×8, `4` contiguous 4×8, `5` contiguous 16×16, `6` contiguous 4×64 |
 
 **Not required:** noisy A/B, `a_noise_seed`, pool target, stratum nonce (nonce only affects CPU `pearl_generate_ab` seeding; CUDA proof uses GPU-generated signal matrices from the hit attempt).
 
@@ -279,8 +279,10 @@ Proof building (`cp_proof_build` / `build_plain_proof_b64` in `rust/cp-proof-ffi
 | 2 CUTLASS | 8 | 8 | `PEARL_CUTLASS_CONFIG` |
 | 3 contiguous 8×8 | 8 | 8 | `PEARL_CONTIGUOUS_8x8_CONFIG` |
 | 4 contiguous 4×8 | 4 | 8 | `PEARL_CONTIGUOUS_4x8_CONFIG` |
+| 5 contiguous 16×16 | 16 | 16 | `PEARL_CONTIGUOUS_16x16_CONFIG` |
+| 6 contiguous 4×64 | 4 | 64 | `PEARL_CONTIGUOUS_4x64_CONFIG` |
 
-Row/column patterns are defined in `rust/cp-proof-ffi/src/lib.rs`. OpenCL `--ocl-tile 4x4` and `--ocl-tile 4x8` both use the contiguous 4×8 layout 4.
+Row/column patterns are defined in `rust/cp-proof-ffi/src/lib.rs`. OpenCL `--ocl-tile 4x4` and `--ocl-tile 4x8` both use the contiguous 4×8 layout 4. The Hexagon backend uses layout 6: each 4×64 half of its 4×128 HVX register tile, at zk-pow's limit of h·w = 256. The CPU and Intel NPU backends use layout 5.
 
 ### `PlainProof` payload
 
@@ -315,6 +317,10 @@ The pool already holds `header` from `mining.notify`. It parses the proof, recon
 ### Local verify (`--verify`)
 
 `cp_proof_verify` checks jackpot against a **pool target** (32-byte BE U256) using zk-pow, with the same header and proof blob. Optional pre-submit check in the miner when `--verify` is enabled.
+The miner verifies from memory (the share's header snapshot and the proof just built) and writes nothing
+to disk; only `--dry-run` (and `--mock`) saves `pp_header.bin` / `pp_proof.b64` next to the executable.
+Until 2026-10-25 the header was written there every job and `--verify` read both files back, so two
+miners started from the same directory could verify against each other's header ("Hash A mismatch").
 
 ---
 
@@ -368,4 +374,3 @@ The pool already holds `header` from `mining.notify`. It parses the proof, recon
 | zk-pow noise | `third_party/zk-pow/src/circuit/pearl_noise.rs` |
 | zk-pow jackpot | `third_party/zk-pow/src/circuit/chip/jackpot/helper.rs` |
 | zk-pow verify | `third_party/zk-pow/src/api/verify.rs` |
-| CLI helper | `scripts/plain_proof_host.py` |

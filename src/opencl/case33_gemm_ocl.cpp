@@ -3,7 +3,9 @@
 #include "case32_layout.hpp"
 #include "case32_prepack.hpp"
 #include "cp_config.h"
+#include "cp_noise.h"
 
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -145,6 +147,34 @@ int amd_wmma_arch(const std::string &device_name) {
     return 0;
 }
 
+/* AMD GCN up to gfx8 (no int8 dot instructions at all): ROCm/PAL report "gfx803",
+   the Windows driver and Mesa report the chip name ("Ellesmere", "polaris10", ...). */
+bool amd_gcn_pre_gfx9(const std::string &device_name) {
+    std::string n = device_name;
+    for (char &c : n) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    const size_t pos = n.find("gfx");
+    if (pos != std::string::npos && pos + 3 < n.size()) {
+        /* Three digits after "gfx" starting with 6..8: gfx6xx-gfx8xx. */
+        const size_t end = n.find_first_not_of("0123456789abcdef", pos + 3);
+        const size_t ndig = (end == std::string::npos ? n.size() : end) - (pos + 3);
+        const char d = n[pos + 3];
+        return ndig == 3 && d >= '6' && d <= '8';
+    }
+    static const char *const kChips[] = {
+            "polaris", "ellesmere", "baffin", "lexa", "fiji", "tonga", "iceland",
+            "topaz", "carrizo", "stoney", "hawaii", "bonaire", "tahiti", "pitcairn",
+            "capeverde", "cape verde", "oland", "hainan", "kalindi", "mullins", "spectre",
+            "spooky", "kaveri", "kabini", "vegam"};
+    for (const char *chip : kChips) {
+        if (n.find(chip) != std::string::npos) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /* Build ordered candidate list. issue_mode==1 (broadcast) is handled by caller. */
 std::vector<Case32OclDotBackend> select_dot_backends(Case32OclDotPolicy policy, bool vendor_amd,
                                                      bool has_khr, int wmma_arch) {
@@ -231,12 +261,23 @@ void Case33GemmOcl::set_issue_broadcast(int on) {
     issue_mode_ = on ? 1 : 0;
 }
 
-void Case33GemmOcl::set_cpm_int(int on) {
-    use_cpm_int_ = on != 0;
+const char *Case33GemmOcl::cpm_type_name() const {
+    switch (resolved_cpm_type_) {
+    case Case32OclCpmType::Int:
+        return "int";
+    case Case32OclCpmType::Mad24:
+        return "mad24";
+    default:
+        return "float";
+    }
 }
 
 void Case33GemmOcl::set_use_lds(int on) {
     use_lds_ = on != 0;
+}
+
+void Case33GemmOcl::set_double_buffer(int on) {
+    double_buffer_ = on != 0;
 }
 
 Case33GemmOcl::~Case33GemmOcl() {
@@ -300,7 +341,11 @@ bool Case33GemmOcl::build_kernel_(const char *kernel_cl_path) {
         const bool force_ext = backend == Case32OclDotBackend::KhrDpiForce;
         const bool scalar = backend == Case32OclDotBackend::Scalar;
         const bool use_wmma = backend == Case32OclDotBackend::Wmma;
-        const char *label = dot_backend_label(backend, issue_mode_, use_cpm_int_);
+        const bool gcn =
+                scalar && resolved_cpm_type_ == Case32OclCpmType::Mad24 && issue_mode_ != 2;
+        const bool cpm_int = resolved_cpm_type_ == Case32OclCpmType::Int;
+        const char *label = gcn ? "scalar mad24 (no int8 dot)"
+                                : dot_backend_label(backend, issue_mode_, cpm_int);
 
         if (use_wmma) {
             wmma_arch_ = amd_wmma_arch(ocl_.device_name);
@@ -338,13 +383,34 @@ bool Case33GemmOcl::build_kernel_(const char *kernel_cl_path) {
         build_opts += " -DCASE32_WI_ROWMAJOR=" +
                       std::to_string(case32::wi_row_major() ? 1 : 0);
         build_opts += use_lds_ ? " -DCASE32_USE_LDS=1" : " -DCASE32_USE_LDS=0";
+        build_opts += double_buffer_ ? " -DCASE32_PIPELINE=1" : " -DCASE32_PIPELINE=0";
         if (reqd_wg_size_ > 0) {
             build_opts += " -DCASE32_REQD_WG=" + std::to_string(reqd_wg_size_);
         }
+        if (const64_) {
+            build_opts += " -DCASE32_UNSIGNED=1";   /* constant-64 operands: u8 dot forms */
+        }
         /* Scalar/cpm nest: never let the compiler auto-enable KHR DPI (case36 / beignet-fix). */
-        if (scalar) {
+        if (gcn) {
+            build_opts += " -DCASE32_NO_DPI=1 -DCASE32_GCN_MAD24=1";
+            /* Variant knobs for tuning on hardware: k-loop unroll (1 or 4) and plain
+               a*b+c instead of mad24(). */
+            if (const char *v = std::getenv("CP_OCL_GCN_KUNROLL")) {
+                if (v[0]) {
+                    build_opts += " -DCASE32_GCN_KUNROLL=" + std::to_string(std::atoi(v));
+                }
+            }
+            if (const char *v = std::getenv("CP_OCL_GCN_PLAIN")) {
+                if (v[0] && std::atoi(v) != 0) {
+                    build_opts += " -DCASE32_GCN_PLAIN_MUL=1";
+                }
+            }
+            std::printf("[ocl] GCN kernel options:%s\n",
+                        build_opts.substr(build_opts.find(" -DCASE32_GCN_MAD24")).c_str());
+            std::fflush(stdout);
+        } else if (scalar) {
             build_opts += " -DCASE32_NO_DPI=1";
-            if (use_cpm_int_) {
+            if (cpm_int) {
                 build_opts += " -DCASE32_CPM_INT=1";
             }
             if (issue_mode_ == 2) {
@@ -389,7 +455,9 @@ bool Case33GemmOcl::build_kernel_(const char *kernel_cl_path) {
             using_integer_dot_ = use_dot;
             using_asm_dot_ = use_asm;
             using_builtin_dot_ = use_builtin || use_sudot;
-            using_cpm_ = scalar && issue_mode_ != 2;
+            using_cpm_ = scalar && !gcn && issue_mode_ != 2;
+            using_gcn_ = gcn;
+            cpm_type_used_ = scalar && issue_mode_ != 2;
             std::snprintf(dpi_status_, sizeof(dpi_status_), "%s: OK", status_label);
             return true;
         };
@@ -411,12 +479,16 @@ bool Case33GemmOcl::build_kernel_(const char *kernel_cl_path) {
                         " -DHASH_NR=" + std::to_string(case32::hash_tile_nr()) +
                         " -DCASE32_COALESCE=1 -DCASE32_WI_ROWMAJOR=" +
                         std::to_string(case32::wi_row_major() ? 1 : 0) +
-                        (use_lds_ ? " -DCASE32_USE_LDS=1" : " -DCASE32_USE_LDS=0");
+                        (use_lds_ ? " -DCASE32_USE_LDS=1" : " -DCASE32_USE_LDS=0") +
+                        (double_buffer_ ? " -DCASE32_PIPELINE=1" : " -DCASE32_PIPELINE=0");
                 if (issue_mode_ == 2) {
                     build_opts2 += " -DCASE32_FORCE_PACKED=1";
                 }
                 if (reqd_wg_size_ > 0) {
                     build_opts2 += " -DCASE32_REQD_WG=" + std::to_string(reqd_wg_size_);
+                }
+                if (const64_) {
+                    build_opts2 += " -DCASE32_UNSIGNED=1";
                 }
                 if (ocl_.build_program_from_file(kernel_cl_path, build_opts2.c_str(), true)) {
                     return adopt_kernel(label);
@@ -436,8 +508,20 @@ bool Case33GemmOcl::build_kernel_(const char *kernel_cl_path) {
             return false;
         }
 
-        if (!ocl_.safe_build_program_from_file(kernel_cl_path, build_opts.c_str())) {
+        /* Auto mode probes the AMD dot builtins first; on GPUs/drivers without them
+           (Polaris, older drivers) the failure is expected, so report one line instead
+           of the compiler log. CP_OCL_BUILD_LOG=1 shows the full log. */
+        const char *show_log = std::getenv("CP_OCL_BUILD_LOG");
+        const bool probe_quiet = (use_sudot || use_builtin || use_asm) &&
+                                 dot_policy_ == Case32OclDotPolicy::Auto &&
+                                 !(show_log && show_log[0] && std::atoi(show_log) != 0);
+        if (!ocl_.safe_build_program_from_file(kernel_cl_path, build_opts.c_str(), probe_quiet)) {
             std::snprintf(dpi_status_, sizeof(dpi_status_), "%s: BUILD FAILED", label);
+            if (probe_quiet) {
+                std::printf("[ocl] %s: not supported by this GPU/driver, trying the next "
+                            "kernel\n", label);
+                std::fflush(stdout);
+            }
             return false;
         }
         if (use_wmma) {
@@ -458,6 +542,26 @@ bool Case33GemmOcl::build_kernel_(const char *kernel_cl_path) {
 
     const bool vendor_is_amd = ocl_.vendor_name.find("AMD") != std::string::npos ||
                                ocl_.vendor_name.find("Advanced Micro") != std::string::npos;
+
+    /* --ocl-cpm-type auto: GCN gfx6-8 have no int8 dot instructions, so the build falls
+       through to the scalar backend; there use the direct mad24 nest (the float cpm panel
+       spills on gfx803). Only with --ocl-issue auto; broadcast keeps the float panel.
+       CP_OCL_GCN=1/0 overrides the GCN detection. */
+    resolved_cpm_type_ = cpm_type_;
+    if (cpm_type_ == Case32OclCpmType::Auto) {
+        bool gcn_auto = vendor_is_amd && amd_gcn_pre_gfx9(ocl_.device_name);
+        if (const char *g = std::getenv("CP_OCL_GCN")) {
+            if (g[0]) {
+                gcn_auto = std::atoi(g) != 0;
+            }
+        }
+        resolved_cpm_type_ = (gcn_auto && issue_mode_ == 0) ? Case32OclCpmType::Mad24
+                                                            : Case32OclCpmType::Float;
+    } else if (cpm_type_ == Case32OclCpmType::Mad24 && !vendor_is_amd) {
+        std::fprintf(stderr, "[ocl] note: --ocl-cpm-type mad24 is only native on AMD; "
+                             "it may be slower than float or int on this device\n");
+    }
+    cpm_type_used_ = false;
 
     /* One macro block per work-group whenever the device allows it (run_macro_batch_
        then launches with local = kMacroWorkItems); tell the compiler the exact size via
@@ -630,6 +734,7 @@ bool Case33GemmOcl::init_context(const char *kernel_cl_path, int device_index,
     if (!ocl_.init(device_index, platform_filter)) {
         return false;
     }
+    const64_ = const64_req_ && gpu_prep;   /* the constant mode has no host prep path */
     if (!build_kernel_(kernel_cl_path)) {
         return false;
     }
@@ -641,6 +746,7 @@ bool Case33GemmOcl::init_context(const char *kernel_cl_path, int device_index,
             std::fprintf(stderr, "[ocl] prep kernel init failed\n");
             return false;
         }
+        prep_.set_const_signal(const64_ ? 64 : 0);
     } else {
         std::printf("[ocl] skipping GPU prep kernels (--cpu-gen)\n");
     }
@@ -718,11 +824,14 @@ bool Case33GemmOcl::prepare_job(int M, int N, int K, const int8_t *b_colmajor) {
         return false;
     }
 
-    const char *dot_kind = dot_kind_short(adopted_backend_, issue_mode_, use_cpm_int_);
+    const char *dot_kind =
+            using_gcn_ ? "scalar mad24"
+                       : dot_kind_short(adopted_backend_, issue_mode_,
+                                        resolved_cpm_type_ == Case32OclCpmType::Int);
     std::snprintf(backend_, sizeof(backend_),
-                  "OpenCL %dx%d macro batch=%d fused GEMM+XOR+jackpot, hash tile %dx%d KR=%d %s s8s8",
+                  "OpenCL %dx%d macro batch=%d fused GEMM+XOR+jackpot, hash tile %dx%d KR=%d %s %s",
                   case32::kMacroM, case32::kMacroN, macro_batch_, case32::kMR, case32::kNR,
-                  case32::kKR, dot_kind);
+                  case32::kKR, dot_kind, const64_ ? "u8u8 const64" : "s8s8");
     available_ = true;
     return true;
 }
@@ -766,13 +875,34 @@ bool Case33GemmOcl::prepare_job_gpu(int M, int N, int K, const uint8_t b_noise_s
         return false;
     }
 
-    const char *dot_kind = dot_kind_short(adopted_backend_, issue_mode_, use_cpm_int_);
+    const char *dot_kind =
+            using_gcn_ ? "scalar mad24"
+                       : dot_kind_short(adopted_backend_, issue_mode_,
+                                        resolved_cpm_type_ == Case32OclCpmType::Int);
     std::snprintf(backend_, sizeof(backend_),
-                  "OpenCL %dx%d macro batch=%d fused GEMM+XOR+jackpot, register tile %dx%d, hash tile %dx%d KR=%d %s s8s8 GPU-prep",
+                  "OpenCL %dx%d macro batch=%d fused GEMM+XOR+jackpot, register tile %dx%d, hash tile %dx%d KR=%d %s %s GPU-prep",
                   case32::kMacroM, case32::kMacroN, macro_batch_, case32::kMR, case32::kNR,
-                  case32::hash_tile_mr(), case32::hash_tile_nr(), case32::kKR, dot_kind);
+                  case32::hash_tile_mr(), case32::hash_tile_nr(), case32::kKR, dot_kind,
+                  const64_ ? "u8u8 const64" : "s8s8");
     available_ = true;
     return true;
+}
+
+bool Case33GemmOcl::prepare_job_gpu_const64(int M, int N, int K, const uint8_t job_key[32],
+                                            int salted, uint8_t b_noise_seed[32], uint8_t bt_root[32],
+                                            std::vector<uint8_t> *bt_subroots) {
+    available_ = false;
+    if (!const64_ || !context_ready_ || !kernel_ || !prep_.ready() || !job_key || !b_noise_seed ||
+        !bt_root) {
+        return false;
+    }
+    if (!prep_.ensure_buffers(M, N, K) ||
+        !prep_.const_matrix_keyed_hash(N, K, job_key, bt_root, bt_subroots)) {
+        std::fprintf(stderr, "[ocl] constant-64 B commitment failed\n");
+        return false;
+    }
+    pearl_b_noise_seed_from_root(job_key, bt_root, N, salted, b_noise_seed);
+    return prepare_job_gpu(M, N, K, b_noise_seed);
 }
 
 bool Case33GemmOcl::prepare_attempt_gpu(const uint8_t *ab_seed, int ab_seed_len,
@@ -799,8 +929,9 @@ bool Case33GemmOcl::read_A_witness(const uint32_t *block_idx, int num_blocks,
     if (M_ <= 0 || K_ <= 0) {
         return false;
     }
-    return prep_.read_A_witness(static_cast<size_t>(M_) * static_cast<size_t>(K_), block_idx,
-                                num_blocks, block_bytes, blocks_out, subroots_out, root_out);
+    /* constant-64: the committed A has the dummy row after the M_ GEMM rows */
+    return prep_.read_A_witness(static_cast<size_t>(M_ + (const64_ ? 1 : 0)) * static_cast<size_t>(K_),
+                                block_idx, num_blocks, block_bytes, blocks_out, subroots_out, root_out);
 }
 
 bool Case33GemmOcl::prepare_attempt_a(const int8_t *a_rowmajor) {
@@ -813,19 +944,20 @@ bool Case33GemmOcl::prepare_attempt_a(const int8_t *a_rowmajor) {
 
 bool Case33GemmOcl::ensure_jackpot_bufs_() {
     if (!a_key_buf_) {
-        a_key_buf_ = ocl_.alloc_buffer(8 * sizeof(uint32_t), CL_MEM_READ_ONLY);
+        // Host-written every attempt: READ_WRITE, not READ_ONLY (see OpenClContext::write_buffer).
+        a_key_buf_ = ocl_.alloc_buffer(8 * sizeof(uint32_t), CL_MEM_READ_WRITE);
     }
     if (!bound_buf_) {
-        bound_buf_ = ocl_.alloc_buffer(8 * sizeof(uint32_t), CL_MEM_READ_ONLY);
+        bound_buf_ = ocl_.alloc_buffer(8 * sizeof(uint32_t), CL_MEM_READ_WRITE);
     }
     if (!found_buf_) {
         found_buf_ = ocl_.alloc_buffer(sizeof(int), CL_MEM_READ_WRITE);
     }
     if (!out_rows_buf_) {
-        out_rows_buf_ = ocl_.alloc_buffer(sizeof(int), CL_MEM_WRITE_ONLY);
+        out_rows_buf_ = ocl_.alloc_buffer(sizeof(int), CL_MEM_READ_WRITE);
     }
     if (!out_cols_buf_) {
-        out_cols_buf_ = ocl_.alloc_buffer(sizeof(int), CL_MEM_WRITE_ONLY);
+        out_cols_buf_ = ocl_.alloc_buffer(sizeof(int), CL_MEM_READ_WRITE);
     }
     return a_key_buf_ && bound_buf_ && found_buf_ && out_rows_buf_ && out_cols_buf_;
 }
