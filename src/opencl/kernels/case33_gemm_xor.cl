@@ -432,11 +432,6 @@ __kernel void case33_macro_gemm_xor(__global const char *a_pre, __global const c
                                     int fuse_jackpot, int micro_m_begin, int micro_m_count) {
     const int lid = (int)get_local_id(0);
     const int lsz = (int)get_local_size(0);
-#if !CASE32_USE_LDS
-    if (fuse_jackpot && found_flag != 0 && *found_flag != 0) {
-        return;
-    }
-#endif
 
     const int mb = mb_begin + (int)get_group_id(0);
     /* Work-group -> macro block. The linear map (im fastest) makes a 1024-launch
@@ -861,6 +856,9 @@ __kernel void case33_macro_gemm_xor(__global const char *a_pre, __global const c
 #define WMMA_KG_DW_B (MACRO_KG_STRIP_B / 4)
 #define WMMA_KSTEPS (KGROUPS / 4)          /* 16-k WMMA steps per KR panel */
 #define WMMA_WG ((MACRO_M / WMMA_WAVE_ROWS) * (MACRO_N / WMMA_WAVE_COLS) * 32) /* WIs per group */
+#if defined(CASE32_REQD_WG) && CASE32_REQD_WG != WMMA_WG
+#error Use CP_OCL_WMMA_WAVE_N to change the WMMA launch geometry
+#endif
 /* 1: the 16 jackpot words per lane sit in LDS (8 KB per 128-WI group) instead of VGPRs. */
 #ifndef CASE32_WMMA_MSG_LDS
 #define CASE32_WMMA_MSG_LDS 1
@@ -1105,6 +1103,9 @@ inline void wmma_load_step(__private wmma_ab *a, __private wmma_ab *b, __global 
 #ifndef CASE32_WMMA_LDS
 #define CASE32_WMMA_LDS 0
 #endif
+#if CASE32_WMMA_LDS && CASE32_WMMA_PIPELINE
+#error Set CP_OCL_WMMA_PIPELINE=0 when using CASE32_WMMA_LDS
+#endif
 #define WMMA_LSTR (MACRO_M + 8)                 /* LDS dwords per k-group row: halves of a wave
                                                    (k-groups 2 apart) land 16 banks apart */
 #define WMMA_LDS_BUF (4 * WMMA_LSTR)            /* one step of A (or B) */
@@ -1218,11 +1219,7 @@ __kernel void case33_macro_gemm_xor(__global const char *a_pre, __global const c
     (void)micro_m_begin;
     (void)micro_m_count;
     WMMA_EMU_DECL(WMMA_WG);
-#if !CASE32_WMMA_EMU /* emu: the waves of a group must all reach every barrier */
-    if (fuse_jackpot && found_flag != 0 && *found_flag != 0) {
-        return;
-    }
-#endif
+    /* All work-items must take part in WMMA and reach LDS barriers. */
 
     const int mb = mb_begin + (int)get_group_id(0);
     int jm;
@@ -1720,6 +1717,9 @@ inline int8 intel_sub_group_i8_i8_matrix_mad_k32(short8 a, int8 b, int8 acc) {
 #error DPAS_TM x DPAS_TN must fit the sub-group size and divide the macro block
 #endif
 #define DPAS_SGS_M (MACRO_M / DPAS_SG_ROWS)
+#if defined(CASE32_REQD_WG) && CASE32_REQD_WG != DPAS_SGS_M * (MACRO_N / DPAS_SG_COLS) * DPAS_SG
+#error Use CP_OCL_DPAS_TM and CP_OCL_DPAS_TN to change the DPAS launch geometry
+#endif
 #define DPAS_KG_DW_A (MACRO_KG_STRIP_A / 4) /* dwords between consecutive k-groups */
 #define DPAS_KG_DW_B (MACRO_KG_STRIP_B / 4)
 #define DPAS_KSTEPS (KGROUPS / 8)          /* 32-k DPAS steps per KR panel */
@@ -1849,9 +1849,7 @@ __kernel void case33_macro_gemm_xor(__global const char *a_pre, __global const c
     (void)blocks_per_milestone;
     (void)micro_m_begin;
     (void)micro_m_count;
-    if (fuse_jackpot && found_flag != 0 && *found_flag != 0) {
-        return;
-    }
+    /* Every work-item in the subgroup must participate in DPAS. */
 
     const int mb = mb_begin + (int)get_group_id(0);
     int jm;

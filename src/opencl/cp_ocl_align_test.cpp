@@ -371,10 +371,9 @@ done:
 }
 
 extern "C" int cp_opencl_run_gemm_align_test(int device_index) {
-    /* 1024 x 512 = an 8 x 4 macro grid at 128x128, so the 8x4 super-tile swizzle path of
-       the kernel is exercised too; K is the protocol K (32 milestones). */
+    /* At 128x128 the 8x8 macro grid crosses a swizzle super-tile boundary. */
     const int M = 1024;
-    const int N = 512;
+    const int N = 1024;
     const int K = K_DIM;
 
     cp_opencl_configure_tile_for_worker(device_index);
