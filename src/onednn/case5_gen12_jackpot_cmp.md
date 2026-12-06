@@ -118,6 +118,9 @@ Inspect `[onednn] gpu digest vs bound per-word GPU vs CPU compare` lines in stde
 `cp_jackpot::digest_beats_target(digest, bound)` is true on the GPU-written digest. False GPU
 claims are logged and suppressed.
 
+The SIMD-N judge (2026-10-20, `CASE5_JACKPOT_SIMDN`, default) keeps this rule: its N-lane compare is
+branchless in GRF lane masks, and only the found-buffer atomics are predicated (no `jmpi`).
+
 ## Fix (branchless compare, 2026-08-30)
 
 Gen12LP `jmpi` after `cmp` is unreliable even when compare masks are materialized in GRF
@@ -179,7 +182,7 @@ Unconditional per-tile beat stores work; host scan picks minimum spatial beat (n
 
 | File | Role |
 |------|------|
-| `case5_patches/gemmstone/generator/pieces/case5_blake3.cxx` | Fused BLAKE3 epilogue + compare loop (patched into vendored gemmstone) |
+| `src/gpu/intel/gemm/jit/generator/pieces/case5_blake3.cxx` in the oneDNN fork (vendored to `third_party/gemmstone`) | Fused BLAKE3 epilogue + compare loop |
 | `case33_gemm_onednn.cpp` | Host dump, CPU recompute, safety gate |
 | `case5_gemm_launch.cpp` | Kernel args (`blake3_cmp_dump`, `blake3_b0..b7`, …) |
 | `src/cpu/cp_jackpot.hpp` | Reference `digest_beats_target()` |

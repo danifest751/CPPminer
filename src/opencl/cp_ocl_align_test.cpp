@@ -379,10 +379,10 @@ extern "C" int cp_opencl_run_gemm_align_test(int device_index) {
     cp_opencl_configure_tile_for_worker(device_index);
     int dot_policy = 0;
     int issue_mode = 0;
-    int cpm_int = 0;
+    int cpm_type = 0;
     int use_lds = 0;
     int platform_filter = -1;
-    cp_opencl_worker_get_gemm_options(&dot_policy, &issue_mode, &cpm_int, &use_lds,
+    cp_opencl_worker_get_gemm_options(&dot_policy, &issue_mode, &cpm_type, &use_lds,
                                       &platform_filter);
 
     printf("[align-test] OpenCL GEMM milestone words vs CPU: M=%d N=%d K=%d hash tile %dx%d\n",
@@ -392,7 +392,7 @@ extern "C" int cp_opencl_run_gemm_align_test(int device_index) {
     Case33GemmOcl gemm;
     gemm.set_dot_policy(static_cast<Case32OclDotPolicy>(dot_policy));
     gemm.set_issue_mode(issue_mode);
-    gemm.set_cpm_int(cpm_int);
+    gemm.set_cpm_type(static_cast<Case32OclCpmType>(cpm_type));
     gemm.set_use_lds(use_lds);
     if (!gemm.init_context(cp_ocl_resolve_kernel_path().c_str(), device_index, platform_filter,
                            false)) {

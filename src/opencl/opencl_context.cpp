@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -162,6 +163,7 @@ int candidate_rank(const OclDeviceInfo &d) {
 } // namespace
 
 OpenClContext::~OpenClContext() {
+    release_xfer_();
     if (program) {
         clReleaseProgram(program);
         program = nullptr;
@@ -278,6 +280,54 @@ int OpenClContext::list_devices(int platform_filter) {
     return static_cast<int>(devices.size());
 }
 
+static int g_queue_throttle = 0;   /* 0 no hint, 1 high, 2 med, 3 low (cp_ocl_set_queue_throttle) */
+
+extern "C" void cp_ocl_set_queue_throttle(int level) {
+    g_queue_throttle = level;
+}
+
+/* Apple's OpenCL.framework is 1.2 only: it neither exports clCreateCommandQueueWithProperties
+   nor offers cl_khr_throttle_hints, so the hint path is compiled out there. */
+#if !defined(CL_VERSION_2_0) && !defined(__APPLE__)
+/* OpenCL 2.0 entry point (exported by the ICD loader); the 1.2 headers do not declare it. */
+extern "C" CL_API_ENTRY cl_command_queue CL_API_CALL clCreateCommandQueueWithProperties(
+        cl_context, cl_device_id, const cl_ulong *, cl_int *);
+#endif
+
+cl_command_queue OpenClContext::create_queue(cl_context context, cl_device_id device,
+                                             cl_command_queue_properties props, cl_int *err) {
+#ifndef __APPLE__
+    if (g_queue_throttle >= 1 && g_queue_throttle <= 3) {
+        size_t len = 0;
+        std::string ext;
+        if (clGetDeviceInfo(device, CL_DEVICE_EXTENSIONS, 0, nullptr, &len) == CL_SUCCESS && len > 0) {
+            ext.resize(len);
+            if (clGetDeviceInfo(device, CL_DEVICE_EXTENSIONS, len, &ext[0], nullptr) != CL_SUCCESS) {
+                ext.clear();
+            }
+        }
+        if (ext.find("cl_khr_throttle_hints") != std::string::npos) {
+            /* CL_QUEUE_THROTTLE_KHR (0x1097): HIGH 1 << 0, MED 1 << 1, LOW 1 << 2. */
+            const cl_ulong level = 1u << (g_queue_throttle - 1);
+            const cl_ulong qp[] = {CL_QUEUE_PROPERTIES, props, 0x1097, level, 0};
+            cl_int e = CL_SUCCESS;
+            cl_command_queue q = clCreateCommandQueueWithProperties(context, device, qp, &e);
+            if (q && e == CL_SUCCESS) {
+                if (err) *err = CL_SUCCESS;
+                return q;
+            }
+            std::fprintf(stderr, "[ocl] queue throttle hint rejected (%d); using a plain queue\n", e);
+        }
+    }
+#endif
+#ifdef CL_VERSION_2_0
+    const cl_queue_properties plain[] = {CL_QUEUE_PROPERTIES, props, 0};
+    return clCreateCommandQueueWithProperties(context, device, plain, err);
+#else
+    return clCreateCommandQueue(context, device, props, err);
+#endif
+}
+
 bool OpenClContext::init(const OclDeviceInfo &pick) {
     platform = pick.platform;
     device = pick.device;
@@ -309,12 +359,7 @@ bool OpenClContext::init(const OclDeviceInfo &pick) {
     const char *prof_env = std::getenv("CP_OCL_QUEUE_PROFILING");
     const bool profiling = prof_env && prof_env[0] && prof_env[0] != '0';
     const cl_command_queue_properties qprops = profiling ? CL_QUEUE_PROFILING_ENABLE : 0;
-#ifdef CL_VERSION_2_0
-    cl_queue_properties props[] = {CL_QUEUE_PROPERTIES, qprops, 0};
-    queue = clCreateCommandQueueWithProperties(context, device, props, &err);
-#else
-    queue = clCreateCommandQueue(context, device, qprops, &err);
-#endif
+    queue = create_queue(context, device, qprops, &err);
     if (!queue || err != CL_SUCCESS) {
         log_cl_error("clCreateCommandQueue", err);
         return false;
@@ -430,6 +475,16 @@ bool OpenClContext::probe_build(const char *source, const char *build_options) {
         return false;
     }
 
+    /* The NVIDIA OpenCL driver is not fork-safe after context init: the child's
+     * clBuildProgram always fails there. NVIDIA reports build errors normally, so
+     * build in-process instead. */
+    char vendor[128] = {0};
+    if (clGetDeviceInfo(device, CL_DEVICE_VENDOR, sizeof(vendor) - 1, vendor, nullptr) ==
+                CL_SUCCESS &&
+        std::strstr(vendor, "NVIDIA") != nullptr) {
+        return true;
+    }
+
     cl_int probe_err = CL_SUCCESS;
     const char *srcs[] = {source};
     const size_t lens[] = {std::strlen(source)};
@@ -484,21 +539,21 @@ bool OpenClContext::probe_build(const char * /*source*/, const char * /*build_op
 #endif
 
 bool OpenClContext::safe_build_program_from_source(const char *source,
-                                                   const char *build_options) {
+                                                   const char *build_options, bool quiet) {
     if (!probe_build(source, build_options)) {
         return false;
     }
-    return build_program_from_source(source, build_options);
+    return build_program_from_source(source, build_options, quiet);
 }
 
 bool OpenClContext::safe_build_program_from_file(const char *cl_path,
-                                                 const char *build_options) {
+                                                 const char *build_options, bool quiet) {
     const std::string source = read_text_file(cl_path);
     if (source.empty()) {
         std::fprintf(stderr, "Failed to read OpenCL source: %s\n", cl_path);
         return false;
     }
-    return safe_build_program_from_source(source.c_str(), build_options);
+    return safe_build_program_from_source(source.c_str(), build_options, quiet);
 }
 
 cl_kernel OpenClContext::create_kernel(const char *name) const {
@@ -511,23 +566,324 @@ cl_kernel OpenClContext::create_kernel(const char *name) const {
     return kernel;
 }
 
-bool OpenClContext::write_buffer(cl_mem buf, const void *host, size_t bytes, size_t offset) const {
-    const cl_int err =
-            clEnqueueWriteBuffer(queue, buf, CL_TRUE, offset, bytes, host, 0, nullptr, nullptr);
-    if (err != CL_SUCCESS) {
-        log_cl_error("clEnqueueWriteBuffer", err);
+static constexpr size_t kXferStageBytes = 64 * 1024;
+
+// cl_intel_unified_shared_memory entry points (declared here: the bundled CL headers may predate it).
+typedef cl_bitfield cp_cl_mem_properties_intel;
+typedef void *(CL_API_CALL *cp_clHostMemAllocINTEL_fn)(cl_context, const cp_cl_mem_properties_intel *,
+                                                       size_t, cl_uint, cl_int *);
+typedef cl_int(CL_API_CALL *cp_clMemBlockingFreeINTEL_fn)(cl_context, void *);
+typedef cl_int(CL_API_CALL *cp_clSetKernelArgMemPointerINTEL_fn)(cl_kernel, cl_uint, const void *);
+
+static const char *kXferSrc = R"CLC(
+__kernel void cp_xfer_copy(__global const uchar *src, ulong soff, __global uchar *dst, ulong doff,
+                           uint n) {
+    const uint i = get_global_id(0);
+    if (i < n) dst[doff + i] = src[soff + i];
+}
+)CLC";
+
+bool OpenClContext::init_xfer_kernels_() const {
+    size_t ext_len = 0;
+    if (clGetDeviceInfo(device, CL_DEVICE_EXTENSIONS, 0, nullptr, &ext_len) != CL_SUCCESS || !ext_len) {
+        return false;
+    }
+    std::string ext(ext_len, '\0');
+    if (clGetDeviceInfo(device, CL_DEVICE_EXTENSIONS, ext_len, &ext[0], nullptr) != CL_SUCCESS ||
+        ext.find("cl_intel_unified_shared_memory") == std::string::npos) {
+        return false;
+    }
+    usm_alloc_fn_ = clGetExtensionFunctionAddressForPlatform(platform, "clHostMemAllocINTEL");
+    auto alloc_fn = reinterpret_cast<cp_clHostMemAllocINTEL_fn>(usm_alloc_fn_);
+    usm_free_fn_ = clGetExtensionFunctionAddressForPlatform(platform, "clMemBlockingFreeINTEL");
+    usm_arg_fn_ = clGetExtensionFunctionAddressForPlatform(platform, "clSetKernelArgMemPointerINTEL");
+    if (!alloc_fn || !usm_free_fn_ || !usm_arg_fn_) {
+        return false;
+    }
+    cl_int err = CL_SUCCESS;
+    xfer_host_ = alloc_fn(context, nullptr, kXferStageBytes, 0, &err);
+    if (!xfer_host_ || err != CL_SUCCESS) {
+        xfer_host_ = nullptr;
+        return false;
+    }
+    xfer_prog_ = clCreateProgramWithSource(context, 1, &kXferSrc, nullptr, &err);
+    if (!xfer_prog_ || err != CL_SUCCESS ||
+        clBuildProgram(xfer_prog_, 1, &device, "", nullptr, nullptr) != CL_SUCCESS) {
+        return false;
+    }
+    xfer_up_ = clCreateKernel(xfer_prog_, "cp_xfer_copy", &err);
+    if (!xfer_up_ || err != CL_SUCCESS) return false;
+    xfer_down_ = clCreateKernel(xfer_prog_, "cp_xfer_copy", &err);
+    if (!xfer_down_ || err != CL_SUCCESS) return false;
+    xfer_dd_ = clCreateKernel(xfer_prog_, "cp_xfer_copy", &err);
+    if (!xfer_dd_ || err != CL_SUCCESS) return false;
+    xfer_async_ = clCreateKernel(xfer_prog_, "cp_xfer_copy", &err);
+    if (!xfer_async_ || err != CL_SUCCESS) return false;
+    auto set_ptr = reinterpret_cast<cp_clSetKernelArgMemPointerINTEL_fn>(usm_arg_fn_);
+    return set_ptr(xfer_up_, 0, xfer_host_) == CL_SUCCESS &&
+           set_ptr(xfer_down_, 2, xfer_host_) == CL_SUCCESS;
+}
+
+void OpenClContext::release_xfer_() const {
+    if (xfer_up_) clReleaseKernel(xfer_up_);
+    if (xfer_down_) clReleaseKernel(xfer_down_);
+    if (xfer_dd_) clReleaseKernel(xfer_dd_);
+    xfer_dd_ = nullptr;
+    if (xfer_async_) clReleaseKernel(xfer_async_);
+    xfer_async_ = nullptr;
+    if (xfer_prog_) clReleaseProgram(xfer_prog_);
+    xfer_up_ = xfer_down_ = nullptr;
+    xfer_prog_ = nullptr;
+    if (xfer_host_ && usm_free_fn_ && context) {
+        reinterpret_cast<cp_clMemBlockingFreeINTEL_fn>(usm_free_fn_)(context, xfer_host_);
+    }
+    xfer_host_ = nullptr;
+}
+
+bool OpenClContext::stage_small_xfer_(cl_mem buf, size_t bytes, bool device_write) const {
+    if (bytes == 0 || bytes > kXferStageBytes || !context || !queue || !buf) {
+        return false;
+    }
+    if (!xfer_kernels_on_()) {
+        return false;
+    }
+    // A kernel must not write a CL_MEM_READ_ONLY buffer nor read a CL_MEM_WRITE_ONLY one: use the
+    // transfer call for those.
+    cl_mem_flags flags = 0;
+    if (clGetMemObjectInfo(buf, CL_MEM_FLAGS, sizeof(flags), &flags, nullptr) != CL_SUCCESS ||
+        (flags & (device_write ? CL_MEM_READ_ONLY : CL_MEM_WRITE_ONLY))) {
         return false;
     }
     return true;
 }
 
-bool OpenClContext::read_buffer(cl_mem buf, void *host, size_t bytes, size_t offset) const {
-    const cl_int err =
-            clEnqueueReadBuffer(queue, buf, CL_TRUE, offset, bytes, host, 0, nullptr, nullptr);
-    if (err != CL_SUCCESS) {
-        log_cl_error("clEnqueueReadBuffer", err);
+bool OpenClContext::xfer_kernels_on_() const {
+    if (!context || !queue) {
         return false;
     }
+    if (xfer_stage_on_ < 0) {
+        std::lock_guard<std::mutex> lock(*xfer_mu_);
+        if (xfer_stage_on_ < 0) {
+            const char *v = std::getenv("CP_OCL_XFER_STAGE");
+            const bool intel = vendor_name.find("Intel") != std::string::npos ||
+                               platform_name.find("Intel") != std::string::npos;
+            bool on = (v && v[0]) ? v[0] != '0' : (discrete_gpu && intel);
+            if (on && !init_xfer_kernels_()) {
+                std::fprintf(stderr, "[ocl] small-transfer kernel path unavailable; using transfer calls\n");
+                release_xfer_();
+                on = false;
+            }
+            xfer_stage_on_ = on ? 1 : 0;
+        }
+    }
+    return xfer_stage_on_ == 1;
+}
+
+bool OpenClContext::copy_buffer(cl_mem src, size_t src_offset, cl_mem dst, size_t dst_offset,
+                                size_t bytes) const {
+    if (bytes == 0) {
+        return true;
+    }
+    bool kernel_path = bytes <= (size_t(16) << 20) && xfer_kernels_on_();
+    if (kernel_path) {
+        cl_mem_flags sf = 0, df = 0;
+        kernel_path = clGetMemObjectInfo(src, CL_MEM_FLAGS, sizeof(sf), &sf, nullptr) == CL_SUCCESS &&
+                      clGetMemObjectInfo(dst, CL_MEM_FLAGS, sizeof(df), &df, nullptr) == CL_SUCCESS &&
+                      !(sf & CL_MEM_WRITE_ONLY) && !(df & CL_MEM_READ_ONLY);
+    }
+    if (!kernel_path) {
+        const cl_int err = clEnqueueCopyBuffer(queue, src, dst, src_offset, dst_offset, bytes, 0,
+                                               nullptr, nullptr);
+        if (err != CL_SUCCESS) {
+            log_cl_error("clEnqueueCopyBuffer", err);
+            return false;
+        }
+        return true;
+    }
+    std::lock_guard<std::mutex> lock(*xfer_mu_);
+    const cl_ulong soff = src_offset, doff = dst_offset;
+    const cl_uint n = static_cast<cl_uint>(bytes);
+    cl_int err = clSetKernelArg(xfer_dd_, 0, sizeof(cl_mem), &src);
+    if (err == CL_SUCCESS) err = clSetKernelArg(xfer_dd_, 1, sizeof(soff), &soff);
+    if (err == CL_SUCCESS) err = clSetKernelArg(xfer_dd_, 2, sizeof(cl_mem), &dst);
+    if (err == CL_SUCCESS) err = clSetKernelArg(xfer_dd_, 3, sizeof(doff), &doff);
+    if (err == CL_SUCCESS) err = clSetKernelArg(xfer_dd_, 4, sizeof(n), &n);
+    if (err == CL_SUCCESS) {
+        const size_t lws = 64, gws = (bytes + lws - 1) / lws * lws;
+        err = clEnqueueNDRangeKernel(queue, xfer_dd_, 1, nullptr, &gws, &lws, 0, nullptr, nullptr);
+    }
+    if (err != CL_SUCCESS) {
+        log_cl_error("kernel copy", err);
+        return false;
+    }
+    return true;
+}
+
+void *OpenClContext::read_host_alloc(size_t bytes) const {
+    if (bytes == 0) {
+        return nullptr;
+    }
+    if (xfer_kernels_on_() && usm_alloc_fn_) {
+        cl_int err = CL_SUCCESS;
+        void *p = reinterpret_cast<cp_clHostMemAllocINTEL_fn>(usm_alloc_fn_)(context, nullptr, bytes, 0, &err);
+        return (p && err == CL_SUCCESS) ? p : nullptr;
+    }
+    return std::calloc(1, bytes);
+}
+
+void OpenClContext::read_host_free(void *host) const {
+    if (!host) {
+        return;
+    }
+    if (xfer_kernels_on_() && usm_free_fn_ && context) {
+        reinterpret_cast<cp_clMemBlockingFreeINTEL_fn>(usm_free_fn_)(context, host);
+        return;
+    }
+    std::free(host);
+}
+
+bool OpenClContext::enqueue_read_async(cl_mem buf, size_t offset, size_t bytes, void *host,
+                                       cl_event *ev) const {
+    if (!host || !ev) {
+        return false;
+    }
+    if (stage_small_xfer_(buf, bytes, /*device_write=*/false) && xfer_async_) {
+        std::lock_guard<std::mutex> lock(*xfer_mu_);
+        const cl_ulong soff = offset, doff = 0;
+        const cl_uint n = static_cast<cl_uint>(bytes);
+        auto set_ptr = reinterpret_cast<cp_clSetKernelArgMemPointerINTEL_fn>(usm_arg_fn_);
+        cl_int err = clSetKernelArg(xfer_async_, 0, sizeof(cl_mem), &buf);
+        if (err == CL_SUCCESS) err = clSetKernelArg(xfer_async_, 1, sizeof(soff), &soff);
+        if (err == CL_SUCCESS) err = set_ptr(xfer_async_, 2, host);
+        if (err == CL_SUCCESS) err = clSetKernelArg(xfer_async_, 3, sizeof(doff), &doff);
+        if (err == CL_SUCCESS) err = clSetKernelArg(xfer_async_, 4, sizeof(n), &n);
+        if (err == CL_SUCCESS) {
+            const size_t lws = 64, gws = (bytes + lws - 1) / lws * lws;
+            err = clEnqueueNDRangeKernel(queue, xfer_async_, 1, nullptr, &gws, &lws, 0, nullptr, ev);
+        }
+        if (err != CL_SUCCESS) {
+            log_cl_error("kernel read (async)", err);
+            return false;
+        }
+        return true;
+    }
+    const cl_int err = clEnqueueReadBuffer(queue, buf, CL_FALSE, offset, bytes, host, 0, nullptr, ev);
+    if (err != CL_SUCCESS) {
+        log_cl_error("clEnqueueReadBuffer (async)", err);
+        return false;
+    }
+    return true;
+}
+
+// One copy kernel launch (64-wide work-groups), completed with clFinish.
+static cl_int xfer_launch(cl_command_queue queue, cl_kernel k, size_t bytes, cl_event *ev) {
+    const size_t lws = 64, gws = (bytes + lws - 1) / lws * lws;
+    cl_int err = clEnqueueNDRangeKernel(queue, k, 1, nullptr, &gws, &lws, 0, nullptr, ev);
+    if (err == CL_SUCCESS) err = clFinish(queue);
+    return err;
+}
+
+// CP_OCL_XFER_WATCH=<ms> (debug): report transfers slower than <ms> with the buffer's size and flags
+// and the event timestamps (queued -> submit -> start -> end; GPU times need CP_OCL_QUEUE_PROFILING=1).
+static double xfer_watch_ms() {
+    static const double ms = [] {
+        const char *v = std::getenv("CP_OCL_XFER_WATCH");
+        return (v && v[0]) ? std::atof(v) : 0.0;
+    }();
+    return ms;
+}
+
+static void xfer_watch_report(const char *op, cl_mem buf, cl_event ev, size_t bytes, size_t offset,
+                              std::chrono::steady_clock::time_point t0) {
+    const double sec =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    if (sec * 1e3 > xfer_watch_ms()) {
+        cl_ulong q = 0, sb = 0, st = 0, en = 0;
+        const bool prof =
+                ev &&
+                clGetEventProfilingInfo(ev, CL_PROFILING_COMMAND_QUEUED, sizeof(q), &q, nullptr) == CL_SUCCESS &&
+                clGetEventProfilingInfo(ev, CL_PROFILING_COMMAND_SUBMIT, sizeof(sb), &sb, nullptr) == CL_SUCCESS &&
+                clGetEventProfilingInfo(ev, CL_PROFILING_COMMAND_START, sizeof(st), &st, nullptr) == CL_SUCCESS &&
+                clGetEventProfilingInfo(ev, CL_PROFILING_COMMAND_END, sizeof(en), &en, nullptr) == CL_SUCCESS;
+        size_t buf_size = 0;
+        cl_mem_flags buf_flags = 0;
+        clGetMemObjectInfo(buf, CL_MEM_SIZE, sizeof(buf_size), &buf_size, nullptr);
+        clGetMemObjectInfo(buf, CL_MEM_FLAGS, sizeof(buf_flags), &buf_flags, nullptr);
+        std::fprintf(stderr, "[ocl] SLOW %s %zu B @%zu (buffer %zu B, flags 0x%llx): host %.3f s", op,
+                     bytes, offset, buf_size, static_cast<unsigned long long>(buf_flags), sec);
+        if (prof)
+            std::fprintf(stderr, "; gpu queued->submit %.3f s, submit->start %.3f s, start->end %.3f s\n",
+                         double(sb - q) * 1e-9, double(st - sb) * 1e-9, double(en - st) * 1e-9);
+        else
+            std::fprintf(stderr, "\n");
+        std::fflush(stderr);
+    }
+    if (ev) clReleaseEvent(ev);
+}
+
+bool OpenClContext::write_buffer(cl_mem buf, const void *host, size_t bytes, size_t offset) const {
+    const bool watch = xfer_watch_ms() > 0;
+    cl_event ev = nullptr;
+    const auto t0 = std::chrono::steady_clock::now();
+    if (stage_small_xfer_(buf, bytes, /*device_write=*/true)) {
+        std::lock_guard<std::mutex> lock(*xfer_mu_);
+        std::memcpy(xfer_host_, host, bytes);
+        const cl_ulong soff = 0, doff = offset;
+        const cl_uint n = static_cast<cl_uint>(bytes);
+        cl_int err = clSetKernelArg(xfer_up_, 1, sizeof(soff), &soff);
+        if (err == CL_SUCCESS) err = clSetKernelArg(xfer_up_, 2, sizeof(cl_mem), &buf);
+        if (err == CL_SUCCESS) err = clSetKernelArg(xfer_up_, 3, sizeof(doff), &doff);
+        if (err == CL_SUCCESS) err = clSetKernelArg(xfer_up_, 4, sizeof(n), &n);
+        if (err == CL_SUCCESS) err = xfer_launch(queue, xfer_up_, bytes, watch ? &ev : nullptr);
+        if (err != CL_SUCCESS) {
+            log_cl_error("kernel write", err);
+            if (ev) clReleaseEvent(ev);
+            return false;
+        }
+        if (watch) xfer_watch_report("write(kernel)", buf, ev, bytes, offset, t0);
+        return true;
+    }
+    const cl_int err = clEnqueueWriteBuffer(queue, buf, CL_TRUE, offset, bytes, host, 0, nullptr,
+                                            watch ? &ev : nullptr);
+    if (err != CL_SUCCESS) {
+        log_cl_error("clEnqueueWriteBuffer", err);
+        if (ev) clReleaseEvent(ev);
+        return false;
+    }
+    if (watch) xfer_watch_report("write", buf, ev, bytes, offset, t0);
+    return true;
+}
+
+bool OpenClContext::read_buffer(cl_mem buf, void *host, size_t bytes, size_t offset) const {
+    const bool watch = xfer_watch_ms() > 0;
+    cl_event ev = nullptr;
+    const auto t0 = std::chrono::steady_clock::now();
+    if (stage_small_xfer_(buf, bytes, /*device_write=*/false)) {
+        std::lock_guard<std::mutex> lock(*xfer_mu_);
+        const cl_ulong soff = offset, doff = 0;
+        const cl_uint n = static_cast<cl_uint>(bytes);
+        cl_int err = clSetKernelArg(xfer_down_, 0, sizeof(cl_mem), &buf);
+        if (err == CL_SUCCESS) err = clSetKernelArg(xfer_down_, 1, sizeof(soff), &soff);
+        if (err == CL_SUCCESS) err = clSetKernelArg(xfer_down_, 3, sizeof(doff), &doff);
+        if (err == CL_SUCCESS) err = clSetKernelArg(xfer_down_, 4, sizeof(n), &n);
+        if (err == CL_SUCCESS) err = xfer_launch(queue, xfer_down_, bytes, watch ? &ev : nullptr);
+        if (err != CL_SUCCESS) {
+            log_cl_error("kernel read", err);
+            if (ev) clReleaseEvent(ev);
+            return false;
+        }
+        std::memcpy(host, xfer_host_, bytes);
+        if (watch) xfer_watch_report("read(kernel)", buf, ev, bytes, offset, t0);
+        return true;
+    }
+    const cl_int err = clEnqueueReadBuffer(queue, buf, CL_TRUE, offset, bytes, host, 0, nullptr,
+                                           watch ? &ev : nullptr);
+    if (err != CL_SUCCESS) {
+        log_cl_error("clEnqueueReadBuffer", err);
+        if (ev) clReleaseEvent(ev);
+        return false;
+    }
+    if (watch) xfer_watch_report("read", buf, ev, bytes, offset, t0);
     return true;
 }
 
@@ -582,4 +938,50 @@ std::string exe_directory(const char *argv0) {
     }
     return s.substr(0, slash);
 #endif
+}
+
+std::string OpenClContext::pci_bus_id(cl_device_id dev) {
+    if (!dev) {
+        return "";
+    }
+    char buf[32];
+    /* cl_khr_pci_bus_info: CL_DEVICE_PCI_BUS_INFO_KHR */
+    struct {
+        cl_uint domain, bus, device, function;
+    } khr = {0, 0, 0, 0};
+    if (clGetDeviceInfo(dev, 0x410F, sizeof(khr), &khr, nullptr) == CL_SUCCESS) {
+        std::snprintf(buf, sizeof(buf), "%04x:%02x:%02x.%x", khr.domain, khr.bus, khr.device,
+                      khr.function);
+        return buf;
+    }
+    /* cl_amd_device_attribute_query: CL_DEVICE_TOPOLOGY_AMD, type 1 = PCIe */
+    union {
+        struct {
+            cl_uint type;
+            cl_uint data[5];
+        } raw;
+        struct {
+            cl_uint type;
+            cl_char unused[17];
+            cl_char bus, device, function;
+        } pcie;
+    } amd;
+    std::memset(&amd, 0, sizeof(amd));
+    if (clGetDeviceInfo(dev, 0x4037, sizeof(amd), &amd, nullptr) == CL_SUCCESS &&
+        amd.raw.type == 1) {
+        std::snprintf(buf, sizeof(buf), "0000:%02x:%02x.%x", (unsigned)(unsigned char)amd.pcie.bus,
+                      (unsigned)(unsigned char)amd.pcie.device,
+                      (unsigned)(unsigned char)amd.pcie.function);
+        return buf;
+    }
+    /* cl_nv_device_attribute_query: CL_DEVICE_PCI_BUS_ID_NV / SLOT_ID_NV / DOMAIN_ID_NV */
+    cl_uint nv_bus = 0, nv_slot = 0, nv_domain = 0;
+    if (clGetDeviceInfo(dev, 0x4008, sizeof(nv_bus), &nv_bus, nullptr) == CL_SUCCESS) {
+        clGetDeviceInfo(dev, 0x4009, sizeof(nv_slot), &nv_slot, nullptr);
+        clGetDeviceInfo(dev, 0x400A, sizeof(nv_domain), &nv_domain, nullptr);
+        std::snprintf(buf, sizeof(buf), "%04x:%02x:%02x.%x", nv_domain, nv_bus, nv_slot >> 3,
+                      nv_slot & 7);
+        return buf;
+    }
+    return "";
 }

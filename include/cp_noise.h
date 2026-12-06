@@ -17,6 +17,7 @@ extern const uint8_t PEARL_CONTIGUOUS_CONFIG[52];
 extern const uint8_t PEARL_CONTIGUOUS_8x8_CONFIG[52];
 extern const uint8_t PEARL_CONTIGUOUS_4x8_CONFIG[52];
 extern const uint8_t PEARL_CONTIGUOUS_16x16_CONFIG[52];
+extern const uint8_t PEARL_CONTIGUOUS_4x64_CONFIG[52];
 /* Case 7.1 epilogue scatter: 16 A rows x 8 B cols per hash tile. */
 extern const uint8_t PEARL_CUTLASS_CONFIG[52];
 
@@ -36,10 +37,50 @@ int pearl_generate_ab(const uint8_t* seed, int seed_len, int m, int n, int k,
 int pearl_generate_random_a(const uint8_t* seed, int seed_len, int m, int k,
                             int8_t* A_out);
 
+/* Row A refresh (every backend): rewrite one random row with the values
+ * pearl_generate_random_a gives it for this seed; *row_out (may be NULL) gets the row.
+ * The rest of A must already be in [-64, 63], e.g. zeroed or from pearl_generate_random_a. */
+int pearl_fill_random_a_row(const uint8_t* seed, int seed_len, int m, int k, int8_t* A_inout,
+                            int* row_out);
+
 /* Sparse A refresh: one random in-range write per column (row and value from seed).
  * Leaves other entries untouched — caller must ensure A starts in [-64, 63] (e.g. zeros). */
 int pearl_perturb_random_a_one_per_col(const uint8_t* seed, int seed_len, int m, int k,
                                        int8_t* A_inout);
+/* Same, also writing the k byte offsets it wrote (offsets_out[j] for column j; may be NULL). */
+int pearl_perturb_random_a_one_per_col_ex(const uint8_t* seed, int seed_len, int m, int k,
+                                          int8_t* A_inout, uint64_t* offsets_out);
+
+/* Incremental keyed Merkle digest of a matrix: the same value as pearl_keyed_digest_int8,
+ * but it keeps every chunk chaining value and every complete parent of the BLAKE3 tree, so
+ * after a few bytes change only the touched chunks and their ancestors are hashed again.
+ * The first call, or a call with another key, length or buffer, hashes everything. */
+typedef struct PearlMatrixHash PearlMatrixHash;
+PearlMatrixHash* pearl_matrix_hash_create(void);
+void pearl_matrix_hash_free(PearlMatrixHash* h);
+void pearl_matrix_hash_invalidate(PearlMatrixHash* h);
+/* dirty_offsets: byte offsets changed since the previous call on the same buffer (ignored
+ * on a full rebuild). Returns 0 on success; *rehashed_chunks (may be NULL) gets the number
+ * of chunks hashed. */
+int pearl_matrix_hash_digest(PearlMatrixHash* h, const int8_t* mat, size_t raw_len,
+                             const uint8_t key[32], const uint64_t* dirty_offsets,
+                             size_t n_dirty, uint8_t out[32], size_t* rehashed_chunks);
+/* Rebuild h from chunk chaining values computed elsewhere (e.g. on a DSP: 32 bytes per
+ * 1 KB chunk, in order) for the matrix at mat (may be NULL for a matrix that will not be
+ * updated, e.g. an all-zero one), and return the root, as pearl_keyed_digest_int8 would. */
+int pearl_matrix_hash_from_cvs(PearlMatrixHash* h, const int8_t* mat, size_t raw_len,
+                               const uint8_t key[32], const uint8_t* chunk_cvs, uint8_t out[32]);
+/* A whole tree computed elsewhere (the Hexagon DSP's pearlx tree_cvs): level j (0 = the
+ * chunk chaining values) holds the num_chunks >> j complete nodes of 32 bytes, starting at
+ * node pearl_matrix_tree_level_offset(num_chunks, j) (each level padded to 4 nodes, 128
+ * bytes), for every level with at least 2 nodes. pearl_matrix_tree_nodes is the total. */
+size_t pearl_matrix_tree_level_offset(size_t num_chunks, int level);
+size_t pearl_matrix_tree_nodes(size_t num_chunks);
+/* The root from such a tree, as pearl_keyed_digest_int8 would give it. h NULL: read the
+ * tree in place (nothing kept). h given: h takes a copy of the tree, so later
+ * pearl_matrix_hash_digest calls on mat are incremental. */
+int pearl_matrix_hash_from_tree(PearlMatrixHash* h, const int8_t* mat, size_t raw_len,
+                                const uint8_t key[32], const uint8_t* tree, uint8_t out[32]);
 
 int pearl_effective_seed(const uint8_t* header, int header_len, uint64_t nonce,
                          uint8_t* out, int out_cap);
@@ -65,6 +106,11 @@ void pearl_derive_noise_seeds(const uint8_t job_key[32],
 void pearl_b_noise_seed_from_bt(const uint8_t job_key[32],
                                 const int8_t* Bt, int n, int k, int salted,
                                 uint8_t b_noise_seed[32]);
+
+/* Second half of pearl_b_noise_seed_from_bt, from an already computed keyed digest of B^T
+   (e.g. on the GPU). */
+void pearl_b_noise_seed_from_root(const uint8_t job_key[32], const uint8_t hash_b[32], int n,
+                                  int salted, uint8_t b_noise_seed[32]);
 
 /* Zero-B fast path: hash A only, derive a_noise_seed from cached b_noise_seed. */
 void pearl_a_noise_seed_from_a(const uint8_t job_key[32],
