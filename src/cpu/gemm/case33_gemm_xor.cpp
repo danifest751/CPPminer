@@ -1,10 +1,13 @@
 #include "case33_gemm_xor.hpp"
 #include "case33_cpu_features.hpp"
 #include "case33_gemm_xor_dotprod.hpp"
+#include "case33_gemm_xor_i8mm.hpp"
 #include "case33_gemm_xor_neon.hpp"
 
 #if defined(_M_X64) || defined(_M_IX86) || defined(__i386__) || defined(__x86_64__)
 #define CASE33_X86 1
+#include "case33_gemm_xor_avx512vnni.hpp"
+#include "case33_gemm_xor_avx512bw.hpp"
 #include "case33_gemm_xor_avxvnni.hpp"
 #include "case33_gemm_xor_avx2.hpp"
 #include "case33_gemm_xor_ssse3.hpp"
@@ -19,8 +22,10 @@
 #include <atomic>
 #include <climits>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <vector>
 
 #if defined(_OPENMP)
 #include <omp.h>
@@ -33,6 +38,8 @@ constexpr int kNR = Case33GemmXor::kNR;
 constexpr int kKR = Case33GemmXor::kKR;
 constexpr int kTileRows = Case33GemmXor::kTileRows;
 constexpr int kTileCols = Case33GemmXor::kTileCols;
+static_assert(kTileRows == 2 * kMR && kTileCols == kNR,
+              "16x16 hash tile = two vertically adjacent 8x16 micro tiles");
 constexpr int kMacroM = Case33GemmXor::kMacroM;
 constexpr int kMacroN = Case33GemmXor::kMacroN;
 constexpr int kMicroPerMacroM = kMacroM / kMR;
@@ -46,20 +53,49 @@ constexpr int kKGroups = kKR / kRank;
 
 bool resolve_isa(Case33Isa pref, Case33Isa *out, char *error, size_t error_size) {
     const Case33CpuFeatures features = case33_detect_cpu_features();
+    const bool avx512_vnni = CASE33_X86 && features.avx512_vnni;
     const bool avx_vnni = CASE33_X86 && features.avx_vnni;
+    /* AVX-VNNI-INT8 only has the 16x4 assembly kernel. */
+#if defined(CP_HAVE_AVXVNNI_16X4_ASM)
+    const bool avx_vnni_int8_built = true;
+#else
+    const bool avx_vnni_int8_built = false;
+#endif
+    const bool avx_vnni_int8 = avx_vnni_int8_built && CASE33_X86 && features.avx_vnni_int8;
+    const bool avx512_bw = CASE33_X86 && features.avx512_bw;
     const bool avx2 = CASE33_X86 && features.avx2;
     const bool ssse3 = CASE33_X86 && features.ssse3;
+    /* Without CP_HAVE_I8MM_KERNEL the I8MM TU is an empty stub (MSVC or NO_I8MM=ON),
+     * so it must never be selected. */
+#if defined(CP_HAVE_I8MM_KERNEL)
+    const bool i8mm_built = true;
+#else
+    const bool i8mm_built = false;
+#endif
+    const bool i8mm = i8mm_built && case33_is_aarch64_build() && features.i8mm;
     const bool dotprod = case33_is_aarch64_build() && features.dotprod;
     const bool neon = case33_is_aarch64_build() && features.neon;
     switch (pref) {
+    case Case33Isa::Avx512Vnni:
+        if (avx512_vnni) { *out = Case33Isa::Avx512Vnni; return true; }
+        break;
+    case Case33Isa::AvxVnniInt8:
+        if (avx_vnni_int8) { *out = Case33Isa::AvxVnniInt8; return true; }
+        break;
     case Case33Isa::AvxVnni:
         if (avx_vnni) { *out = Case33Isa::AvxVnni; return true; }
+        break;
+    case Case33Isa::Avx512Bw:
+        if (avx512_bw) { *out = Case33Isa::Avx512Bw; return true; }
         break;
     case Case33Isa::Avx2:
         if (avx2) { *out = Case33Isa::Avx2; return true; }
         break;
     case Case33Isa::Sse:
         if (ssse3) { *out = Case33Isa::Sse; return true; }
+        break;
+    case Case33Isa::I8mm:
+        if (i8mm) { *out = Case33Isa::I8mm; return true; }
         break;
     case Case33Isa::DotProd:
         if (dotprod) { *out = Case33Isa::DotProd; return true; }
@@ -72,13 +108,29 @@ bool resolve_isa(Case33Isa pref, Case33Isa *out, char *error, size_t error_size)
         return true;
     case Case33Isa::Auto:
     default:
-        if (avx_vnni) *out = Case33Isa::AvxVnni;
+        if (avx512_vnni) *out = Case33Isa::Avx512Vnni;
+        else if (avx_vnni_int8) *out = Case33Isa::AvxVnniInt8;
+        else if (avx_vnni) *out = Case33Isa::AvxVnni;
+        else if (avx512_bw) *out = Case33Isa::Avx512Bw;
         else if (avx2) *out = Case33Isa::Avx2;
         else if (ssse3) *out = Case33Isa::Sse;
+        else if (i8mm) *out = Case33Isa::I8mm;
         else if (dotprod) *out = Case33Isa::DotProd;
         else if (neon) *out = Case33Isa::Neon;
         else *out = Case33Isa::Scalar;
         return true;
+    }
+    if (pref == Case33Isa::AvxVnniInt8 && !avx_vnni_int8_built) {
+        std::snprintf(error, error_size,
+                      "AVX-VNNI-INT8 kernel not compiled into this build (its 16x4 assembly "
+                      "is built for 64-bit MSVC and ELF targets only)");
+        return false;
+    }
+    if (pref == Case33Isa::I8mm && !i8mm_built) {
+        std::snprintf(error, error_size,
+                      "I8MM kernel not compiled into this build (built with NO_I8MM=ON, "
+                      "or MSVC)");
+        return false;
     }
     std::snprintf(error, error_size, "requested SIMD ISA is unavailable on this build or CPU");
     return false;
@@ -211,9 +263,10 @@ void compute_b_compensation_milestones(const int8_t *b, int K, int N, int num_mi
     }
 }
 
+/* XOR of one 8x16 micro tile (half of a 16x16 hash tile). */
 uint32_t xor_tile(const int32_t *tile_c) {
     uint32_t x = 0u;
-    for (int i = 0; i < kTileRows * kTileCols; ++i) {
+    for (int i = 0; i < kMR * kNR; ++i) {
         x ^= static_cast<uint32_t>(tile_c[i]);
     }
     return x;
@@ -285,6 +338,14 @@ void micro_gemm_xor_fused_k(const int8_t *a_base, const int8_t *b_base, int bloc
                             Case33SseTile sse_tile, bool xor_after_milestone,
                             uint32_t *tile_xor_out) {
 #if CASE33_X86
+    if (isa == Case33Isa::Avx512Vnni) {
+        case33_avx512vnni_micro_gemm_xor_fused_k(a_base, b_base, blocks_k, blocks_per_milestone,
+                                                 num_milestones, N, global_col0,
+                                                 spatial_tile_id, tile_count, b_comp_ms,
+                                                 use_fast_u8s8, xor_after_milestone,
+                                                 tile_xor_out);
+        return;
+    }
     if (isa == Case33Isa::AvxVnni) {
         case33_avxvnni_micro_gemm_xor_fused_k(a_base, b_base, blocks_k, blocks_per_milestone,
                                               num_milestones, N, global_col0, spatial_tile_id,
@@ -292,7 +353,9 @@ void micro_gemm_xor_fused_k(const int8_t *a_base, const int8_t *b_base, int bloc
                                               xor_after_milestone, tile_xor_out);
         return;
     }
-    if (isa == Case33Isa::Avx2) {
+    /* AVX512-BW only has a two-tile (zmm 16x16) kernel; single tiles (pair disabled via
+     * CP_AVX512_PAIR=0, odd tail) run the AVX2 kernel, which every AVX512BW CPU supports. */
+    if (isa == Case33Isa::Avx2 || isa == Case33Isa::Avx512Bw) {
         case33_avx2_micro_gemm_xor_fused_k(a_base, b_base, blocks_k, blocks_per_milestone,
                                            num_milestones, N, global_col0, spatial_tile_id,
                                            tile_count, b_comp_ms, use_fast_u8s8,
@@ -307,6 +370,12 @@ void micro_gemm_xor_fused_k(const int8_t *a_base, const int8_t *b_base, int bloc
         return;
     }
 #endif
+    if (isa == Case33Isa::I8mm) {
+        case33_i8mm_micro_gemm_xor_fused_k(a_base, b_base, blocks_k, blocks_per_milestone,
+                                            num_milestones, spatial_tile_id, tile_count,
+                                            xor_after_milestone, tile_xor_out);
+        return;
+    }
     if (isa == Case33Isa::DotProd) {
         case33_dotprod_micro_gemm_xor_fused_k(a_base, b_base, blocks_k, blocks_per_milestone,
                                                num_milestones, spatial_tile_id, tile_count,
@@ -335,6 +404,275 @@ void micro_gemm_xor_milestones(const int8_t *a_base, const int8_t *b_base, int b
                            use_fast_u8s8, isa, sse_tile, xor_after_milestone, tile_xor_out);
 }
 
+/* AVX512-VNNI and AVX512-BW can fuse two vertically adjacent 8x16 tiles into one 16x16 zmm
+ * block that shares every B broadcast; tile geometry and milestone schedule are unchanged. */
+bool micro_gemm_xor_pair_capable(Case33Isa isa) {
+#if CASE33_X86
+    return (isa == Case33Isa::Avx512Vnni || isa == Case33Isa::Avx512Bw) &&
+           case33_avx512vnni_pair_enabled();
+#else
+    (void)isa;
+    return false;
+#endif
+}
+
+void micro_gemm_xor_milestones_pair(const int8_t *a_base0, const int8_t *a_base1,
+                                    const int8_t *b_base, int blocks_k,
+                                    int blocks_per_milestone, int num_milestones, int N,
+                                    int global_col0, size_t spatial_tile_id0,
+                                    size_t spatial_tile_id1, size_t tile_count,
+                                    const int32_t *b_comp_ms, bool use_fast_u8s8,
+                                    Case33Isa isa, bool xor_after_milestone,
+                                    uint32_t *tile_xor_out) {
+#if CASE33_X86
+    if (isa == Case33Isa::Avx512Bw) {
+        case33_avx512bw_micro_gemm_xor_fused_k_x2(
+                a_base0, a_base1, b_base, blocks_k, blocks_per_milestone, num_milestones, N,
+                global_col0, spatial_tile_id0, spatial_tile_id1, tile_count, b_comp_ms,
+                use_fast_u8s8, xor_after_milestone, tile_xor_out);
+        return;
+    }
+    case33_avx512vnni_micro_gemm_xor_fused_k_x2(
+            a_base0, a_base1, b_base, blocks_k, blocks_per_milestone, num_milestones, N,
+            global_col0, spatial_tile_id0, spatial_tile_id1, tile_count, b_comp_ms,
+            use_fast_u8s8, xor_after_milestone, tile_xor_out);
+#else
+    (void)isa; (void)a_base0; (void)a_base1; (void)b_base; (void)blocks_k; (void)blocks_per_milestone;
+    (void)num_milestones; (void)N; (void)global_col0; (void)spatial_tile_id0;
+    (void)spatial_tile_id1; (void)tile_count; (void)b_comp_ms; (void)use_fast_u8s8;
+    (void)xor_after_milestone; (void)tile_xor_out;
+#endif
+}
+
+/* 16x4 register-tile kernels ported from gemm_xor_benchmark Case 3.5, all assembly
+ * (case33_avxvnni_16x4_*.asm/.S, generated by case33_avxvnni_16x4_gen.py), in builds with it:
+ * AVX-VNNI, AVX2 and SSSE3 u8s8, and AVX-VNNI-INT8 s8s8 (its only kernel). The u8s8 ones run
+ * in the fast mode only (exact s8s8 keeps the 8x16 kernels), and CP_AVXVNNI_16X4=0,
+ * CP_AVX2_16X4=0 or CP_SSSE3_16X4=0 falls back to that ISA's 8x16 kernel, as do builds
+ * without the assembly. Hash tiles are 16x16: each 16x4 kernel call XORs its block's milestone
+ * words straight into the tile's [K/128] array, so the four column quarters need no fold pass. */
+bool env_enabled(const char *name) {
+    const char *env = std::getenv(name);
+    return !(env && std::atoi(env) == 0);
+}
+
+enum class Tile16x4 { None, U8S8, S8S8, Avx2U8S8, Ssse3U8S8 };
+
+Tile16x4 tile16x4_kernel(Case33Isa isa, bool use_fast_u8s8) {
+#if defined(CP_HAVE_AVXVNNI_16X4_ASM)
+    static const bool avxvnni = env_enabled("CP_AVXVNNI_16X4");
+    if (isa == Case33Isa::AvxVnniInt8) {
+        return Tile16x4::S8S8;
+    }
+    if (isa == Case33Isa::AvxVnni && use_fast_u8s8 && avxvnni) {
+        return Tile16x4::U8S8;
+    }
+    static const bool avx2 = env_enabled("CP_AVX2_16X4");
+    static const bool ssse3 = env_enabled("CP_SSSE3_16X4");
+    if (isa == Case33Isa::Avx2 && use_fast_u8s8 && avx2) {
+        return Tile16x4::Avx2U8S8;
+    }
+    if (isa == Case33Isa::Sse && use_fast_u8s8 && ssse3) {
+        return Tile16x4::Ssse3U8S8;
+    }
+#endif
+    (void)isa;
+    (void)use_fast_u8s8;
+    return Tile16x4::None;
+}
+
+constexpr int kQuarterCols = 4;
+constexpr int kQuarters = kNR / kQuarterCols;
+constexpr int kQuarterPanel = kKGroups * kQuarterCols * kRank; /* bytes per K panel */
+static_assert(kNR == 2 * kColsPerGroup && kQuarterPanel * kQuarters == kPanelB,
+              "16x4 quarter layout assumes 16-column B panels of two 8-column groups");
+
+/* Packed B, per 16-column tile [K panel][8-col group][K/4][8 cols][4 K bytes], rewritten in
+ * place to [4-col quarter][K panel][K/4][4 cols][4 K bytes]: each quarter the 16x4 kernel
+ * reads is contiguous over all of K, as in Case 3.5. */
+void relayout_b_quarters(int8_t *b, int tile_cols, int blocks_k) {
+    const size_t tile_bytes = static_cast<size_t>(blocks_k) * kPanelB;
+#if defined(_OPENMP)
+#pragma omp parallel
+#endif
+    {
+        std::vector<int8_t> src(tile_bytes);
+#if defined(_OPENMP)
+#pragma omp for schedule(static)
+#endif
+        for (int tc = 0; tc < tile_cols; ++tc) {
+            int8_t *tile = b + static_cast<size_t>(tc) * tile_bytes;
+            std::memcpy(src.data(), tile, tile_bytes);
+            int8_t *dst = tile;
+            for (int q = 0; q < kQuarters; ++q) {
+                for (int kb = 0; kb < blocks_k; ++kb) {
+                    const int8_t *group = src.data() + static_cast<size_t>(kb) * kPanelB +
+                                          (q / 2) * (kKGroups * kColsPerGroup * kRank) +
+                                          (q % 2) * kQuarterCols * kRank;
+                    for (int kg = 0; kg < kKGroups; ++kg) {
+                        std::memcpy(dst, group + kg * kColsPerGroup * kRank,
+                                    kQuarterCols * kRank);
+                        dst += kQuarterCols * kRank;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/* Per-panel corrections the 16x4 kernel subtracts, [16-col tile][quarter][K panel][4 cols]:
+ * 128 * sum(B) over the panel, i.e. minus the 8x16 kernels' b_comp_ms ([milestone][N]). */
+void build_corrections_16x4(const std::vector<int32_t> &b_comp_ms, int N, int blocks_k,
+                            std::vector<int32_t> *out) {
+    out->resize(static_cast<size_t>(N) * blocks_k);
+    int32_t *dst = out->data();
+    for (int tc = 0; tc < N / kNR; ++tc) {
+        for (int q = 0; q < kQuarters; ++q) {
+            for (int kb = 0; kb < blocks_k; ++kb) {
+                const int32_t *src = b_comp_ms.data() + static_cast<size_t>(kb) * N +
+                                     tc * kNR + q * kQuarterCols;
+                for (int c = 0; c < kQuarterCols; ++c) {
+                    *dst++ = static_cast<int32_t>(0u - static_cast<uint32_t>(src[c]));
+                }
+            }
+        }
+    }
+}
+
+#if defined(CP_HAVE_AVXVNNI_16X4_ASM)
+extern "C" void case33_avxvnni_16x4_xor(const int8_t *a, const int8_t *b, int blocks,
+                                        uint32_t *out, const int32_t *correction);
+extern "C" void case33_avxvnni_int8_16x4_xor(const int8_t *a, const int8_t *b, int blocks,
+                                             uint32_t *out);
+extern "C" void case33_avx2_16x4_xor(const int8_t *a, const int8_t *b, int blocks,
+                                     uint32_t *out, const int32_t *correction);
+extern "C" void case33_ssse3_16x4_xor(const int8_t *a, const int8_t *b, int blocks,
+                                      uint32_t *out, const int32_t *correction);
+
+/* One 16x4 tile over all of K: rows 0-7 from the packed 8-row tile a, rows 8-15 from the next
+ * one; tile_xor[kb] ^= the XOR of its 64 cells after panel kb. correction: the quarter's
+ * (build_corrections_16x4) for the u8s8 kernels, else unused. */
+inline void run_16x4(Tile16x4 kernel, const int8_t *a, const int8_t *b_quarter, int blocks_k,
+                     const int32_t *correction, uint32_t *tile_xor) {
+    switch (kernel) {
+    case Tile16x4::S8S8:
+        case33_avxvnni_int8_16x4_xor(a, b_quarter, blocks_k, tile_xor);
+        break;
+    case Tile16x4::U8S8:
+        case33_avxvnni_16x4_xor(a, b_quarter, blocks_k, tile_xor, correction);
+        break;
+    case Tile16x4::Avx2U8S8:
+        case33_avx2_16x4_xor(a, b_quarter, blocks_k, tile_xor, correction);
+        break;
+    case Tile16x4::Ssse3U8S8:
+        case33_ssse3_16x4_xor(a, b_quarter, blocks_k, tile_xor, correction);
+        break;
+    default:
+        break;
+    }
+}
+
+/* One 128x128 macro block with a 16x4 kernel, in Case 3.5's order for it:
+ *   - AVX-VNNI(-INT8), column-outer: per 16-column tile, each B quarter (16 KiB at K=4096)
+ *     sweeps the macro's eight 16-row groups while it is hot in L1, and A streams from L2;
+ *   - AVX2 / SSSE3, rows-outer: each 16-row A strip (64 KiB at K=4096) stays cache-resident
+ *     while the macro's B quarters stream (Case 3.5 measured 0.97 vs 0.87 TOPS for AVX2).
+ * Each kernel call XORs its block into its 16x16 hash tile's milestone words;
+ * emit(hash_row, tile_col, milestone_xor) runs for each tile (hash_row in 16-row units) once
+ * its four quarters are done. corrections: the u8s8 kernels' (build_corrections_16x4), null
+ * for s8s8. Returns false as soon as stop() or emit asks to stop. */
+template <typename Emit, typename Stop>
+bool macro_16x4(Tile16x4 kernel, const int8_t *a_pre, const int8_t *b_pre, int blocks_k,
+                int im, int jm, const int32_t *corrections, Emit &&emit, Stop &&stop) {
+    constexpr int kHashPerMacroM = kMacroM / kTileRows;
+    const size_t a_tile_stride = static_cast<size_t>(blocks_k) * kPanelA;
+    const size_t quarter_bytes = static_cast<size_t>(blocks_k) * kQuarterPanel;
+    const size_t quarter_corr = static_cast<size_t>(blocks_k) * kQuarterCols;
+    const int tr0 = im * kMicroPerMacroM;
+    const int hr0 = im * kHashPerMacroM;
+    /* h: hash-tile row in the macro (8-row A tiles 2h and 2h+1). */
+    const auto quarter = [&](int tc_global, int q, int h, uint32_t *tile_xor) {
+        const size_t qi = static_cast<size_t>(tc_global) * kQuarters + q;
+        run_16x4(kernel, a_pre + static_cast<size_t>(tr0 + 2 * h) * a_tile_stride,
+                 b_pre + qi * quarter_bytes, blocks_k,
+                 kernel != Tile16x4::S8S8 && corrections ? corrections + qi * quarter_corr
+                                                         : nullptr,
+                 tile_xor);
+    };
+
+    if (kernel == Tile16x4::Avx2U8S8 || kernel == Tile16x4::Ssse3U8S8) {
+        for (int h = 0; h < kHashPerMacroM; ++h) {
+            for (int tc = 0; tc < kMicroPerMacroN; ++tc) {
+                if (stop()) {
+                    return false;
+                }
+                const int tc_global = jm * kMicroPerMacroN + tc;
+                uint32_t acc[kNumMilestones] = {};
+                for (int q = 0; q < kQuarters; ++q) {
+                    quarter(tc_global, q, h, acc);
+                }
+                if (!emit(hr0 + h, tc_global, acc)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    for (int tc = 0; tc < kMicroPerMacroN; ++tc) {
+        if (stop()) {
+            return false;
+        }
+        const int tc_global = jm * kMicroPerMacroN + tc;
+        uint32_t acc[kHashPerMacroM][kNumMilestones] = {};
+        for (int q = 0; q < kQuarters; ++q) {
+            for (int h = 0; h < kHashPerMacroM; ++h) {
+                quarter(tc_global, q, h, acc[h]);
+            }
+        }
+        for (int h = 0; h < kHashPerMacroM; ++h) {
+            if (!emit(hr0 + h, tc_global, acc[h])) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+#endif
+
+/* One 16x16 hash tile with the 8x16 kernels: micro tiles a_base (rows 0-7) and the next A tile
+ * (rows 8-15) against b_base, as one pair call where the ISA has one, then XORed into
+ * hash_xor[kNumMilestones]. Without xor_after_milestone (GEMM only) hash_xor is all zero. */
+void hash_tile_8x16(const int8_t *a_base, size_t a_tile_stride, const int8_t *b_base,
+                    int blocks_k, int blocks_per_milestone, int num_milestones, int N,
+                    int micro_col0, const int32_t *b_comp_ms, bool use_fast_u8s8,
+                    Case33Isa isa, Case33SseTile sse_tile, bool pair, bool xor_after_milestone,
+                    uint32_t *hash_xor) {
+    /* With tile_count 1, tile 0's milestones land in [0, kNumMilestones) and tile 1's in
+     * [kNumMilestones, 2 * kNumMilestones). */
+    uint32_t halves[2 * kNumMilestones] = {};
+    if (pair) {
+        micro_gemm_xor_milestones_pair(a_base, a_base + a_tile_stride, b_base, blocks_k,
+                                       blocks_per_milestone, num_milestones, N, micro_col0,
+                                       /*spatial_tile_id0=*/0,
+                                       /*spatial_tile_id1=*/kNumMilestones,
+                                       /*tile_count=*/1, b_comp_ms, use_fast_u8s8, isa,
+                                       xor_after_milestone, halves);
+    } else {
+        for (int r = 0; r < 2; ++r) {
+            micro_gemm_xor_milestones(a_base + r * a_tile_stride, b_base, blocks_k,
+                                      blocks_per_milestone, num_milestones, N, micro_col0,
+                                      /*spatial_tile_id=*/static_cast<size_t>(r) *
+                                              kNumMilestones,
+                                      /*tile_count=*/1, b_comp_ms, use_fast_u8s8, isa,
+                                      sse_tile, xor_after_milestone, halves);
+        }
+    }
+    for (int ms = 0; ms < kNumMilestones; ++ms) {
+        hash_xor[ms] = halves[ms] ^ halves[kNumMilestones + ms];
+    }
+}
+
 // Case 3.2 macro schedule: 2D OpenMP (dynamic) over macro blocks, tc outer / tr inner (B reuse).
 void run_hardcoded_macro_xor(const int8_t *a_pre, const int8_t *b_pre, int N, int blocks_k,
                              int blocks_per_milestone, int num_milestones, int macro_rows,
@@ -347,18 +685,47 @@ void run_hardcoded_macro_xor(const int8_t *a_pre, const int8_t *b_pre, int N, in
     const size_t b_tile_stride =
             static_cast<size_t>(blocks_k) * static_cast<size_t>(kPanelB);
     const int macro_blocks = macro_cols * macro_rows;
+    const bool pair = micro_gemm_xor_pair_capable(isa);
 
-    /* Dynamic: rebalance across hybrid P/E cores. Chunk ~1k amortizes dispatch
-     * on ~1M macros (128k×128k) while leaving enough steal opportunities. */
+#if defined(CP_HAVE_AVXVNNI_16X4_ASM)
+    /* The 16x4 kernels always XOR (cheap); GEMM-only callers just ignore the result.
+     * For u8s8, b_comp_ms holds their per-quarter corrections (build_corrections_16x4). */
+    const Tile16x4 tile16x4 = tile16x4_kernel(isa, use_fast_u8s8);
+    if (tile16x4 != Tile16x4::None) {
+        (void)xor_after_milestone;
+        uint32_t *dst = out->data();
 #if defined(_OPENMP)
-#pragma omp parallel for schedule(dynamic, 1024)
+#pragma omp parallel for schedule(dynamic, 1)
+#endif
+        for (int mb = 0; mb < macro_blocks; ++mb) {
+            macro_16x4(
+                    tile16x4, a_pre, b_pre, blocks_k, mb % macro_rows, mb / macro_rows, b_comp_ms,
+                    [&](int hr, int tc, const uint32_t *ms_xor) {
+                        const size_t id = static_cast<size_t>(hr) * tile_cols + tc;
+                        for (int ms = 0; ms < kNumMilestones; ++ms) {
+                            dst[static_cast<size_t>(ms) * tile_count + id] = ms_xor[ms];
+                        }
+                        return true;
+                    },
+                    [] { return false; });
+        }
+        return;
+    }
+#endif
+
+    /* Dynamic: rebalance across hybrid P/E cores. Chunk 1: one 128x128 macro is
+     * ~67M MAC (~1 ms/core), so per-chunk dispatch (an atomic add) is noise, while
+     * a large chunk starves the pool on small matrices (8k×8k = 4096 macros gave a
+     * single chunk, i.e. one thread did the whole scan) and leaves a multi-second
+     * tail at 128k×128k. */
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(dynamic, 1)
 #endif
     for (int mb = 0; mb < macro_blocks; ++mb) {
         const int jm = mb / macro_rows;
         const int im = mb % macro_rows;
         const int col0 = jm * kMacroN;
         const int tc0 = jm * kMicroPerMacroN;
-        const int row0 = im * kMacroM;
         const int tr0 = im * kMicroPerMacroM;
 
         for (int tc = 0; tc < kMicroPerMacroN; ++tc) {
@@ -367,19 +734,24 @@ void run_hardcoded_macro_xor(const int8_t *a_pre, const int8_t *b_pre, int N, in
             const int8_t *b_base =
                     b_pre + static_cast<size_t>(tc_global) * b_tile_stride;
 
-            for (int tr = 0; tr < kMicroPerMacroM; ++tr) {
+            /* 8x16 micro tiles tr and tr+1 form one 16x16 hash tile. */
+            for (int tr = 0; tr < kMicroPerMacroM; tr += 2) {
                 const int tr_global = tr0 + tr;
-                const int micro_row0 = row0 + tr * kMR;
                 const int8_t *a_base =
                         a_pre + static_cast<size_t>(tr_global) * a_tile_stride;
                 const size_t spatial_tile_id =
-                        static_cast<size_t>(tr_global) * static_cast<size_t>(tile_cols) +
+                        static_cast<size_t>(tr_global / 2) * static_cast<size_t>(tile_cols) +
                         static_cast<size_t>(tc_global);
-
-                micro_gemm_xor_milestones(
-                        a_base, b_base, blocks_k, blocks_per_milestone, num_milestones,
-                        N, micro_col0, spatial_tile_id, tile_count, b_comp_ms,
-                        use_fast_u8s8, isa, sse_tile, xor_after_milestone, out->data());
+                uint32_t hash_xor[kNumMilestones];
+                hash_tile_8x16(a_base, a_tile_stride, b_base, blocks_k, blocks_per_milestone,
+                               num_milestones, N, micro_col0, b_comp_ms, use_fast_u8s8, isa,
+                               sse_tile, pair, xor_after_milestone, hash_xor);
+                if (xor_after_milestone) {
+                    for (int ms = 0; ms < kNumMilestones; ++ms) {
+                        (*out)[static_cast<size_t>(ms) * tile_count + spatial_tile_id] =
+                                hash_xor[ms];
+                    }
+                }
             }
         }
     }
@@ -410,12 +782,46 @@ bool run_online_tile_scan(
     const size_t b_tile_stride =
             static_cast<size_t>(blocks_k) * static_cast<size_t>(kPanelB);
     const int macro_blocks = macro_cols * macro_rows;
+    const bool pair = micro_gemm_xor_pair_capable(isa);
     std::atomic<int> stop{0};
 
-    /* Dynamic: rebalance across hybrid P/E cores. Chunk ~4k amortizes dispatch
-     * on ~1M macros (128k×128k) while leaving enough steal opportunities. */
+#if defined(CP_HAVE_AVXVNNI_16X4_ASM)
+    /* For u8s8, b_comp_ms holds the 16x4 kernels' per-quarter corrections
+     * (build_corrections_16x4). */
+    const Tile16x4 tile16x4 = tile16x4_kernel(isa, use_fast_u8s8);
+    if (tile16x4 != Tile16x4::None) {
 #if defined(_OPENMP)
-#pragma omp parallel for schedule(dynamic, 4096)
+#pragma omp parallel for schedule(dynamic, 1)
+#endif
+        for (int mb = 0; mb < macro_blocks; ++mb) {
+            const bool done = macro_16x4(
+                    tile16x4, a_pre, b_pre, blocks_k, mb % macro_rows, mb / macro_rows, b_comp_ms,
+                    [&](int hr, int tc, const uint32_t *ms_xor) {
+                        return on_tile(ms_xor, hr * kTileRows, tc * kTileCols);
+                    },
+                    [&] {
+                        if (stop.load(std::memory_order_relaxed)) {
+                            return true;
+                        }
+                        if (should_cancel && should_cancel()) {
+                            stop.store(1, std::memory_order_relaxed);
+                            return true;
+                        }
+                        return false;
+                    });
+            if (!done) {
+                stop.store(1, std::memory_order_relaxed);
+            }
+        }
+        return !(should_cancel && should_cancel());
+    }
+#endif
+
+    /* Dynamic, chunk 1: see run_hardcoded_macro_xor. With chunk 4096 an 8k×8k
+     * scan (exactly 4096 macros) ran on ONE thread (118 GMAC/s = one Zen4 core)
+     * and 16k×16k on four; the ~1 ms macro makes per-block dispatch free. */
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(dynamic, 1)
 #endif
     for (int mb = 0; mb < macro_blocks; ++mb) {
         if (stop.load(std::memory_order_relaxed)) {
@@ -440,7 +846,8 @@ bool run_online_tile_scan(
             const int8_t *b_base =
                     b_pre + static_cast<size_t>(tc_global) * b_tile_stride;
 
-            for (int tr = 0; tr < kMicroPerMacroM; ++tr) {
+            /* 8x16 micro tiles tr and tr+1 form one 16x16 hash tile. */
+            for (int tr = 0; tr < kMicroPerMacroM; tr += 2) {
                 if (stop.load(std::memory_order_relaxed)) {
                     break;
                 }
@@ -453,14 +860,11 @@ bool run_online_tile_scan(
                 const int micro_row0 = row0 + tr * kMR;
                 const int8_t *a_base =
                         a_pre + static_cast<size_t>(tr_global) * a_tile_stride;
-
-                uint32_t milestone_xor[kNumMilestones] = {};
-                micro_gemm_xor_milestones(
-                        a_base, b_base, blocks_k, blocks_per_milestone, num_milestones, N,
-                        micro_col0, /*spatial_tile_id=*/0, /*tile_count=*/1, b_comp_ms,
-                        use_fast_u8s8, isa, sse_tile, true, milestone_xor);
-
-                if (!on_tile(milestone_xor, micro_row0, micro_col0)) {
+                uint32_t hash_xor[kNumMilestones];
+                hash_tile_8x16(a_base, a_tile_stride, b_base, blocks_k, blocks_per_milestone,
+                               num_milestones, N, micro_col0, b_comp_ms, use_fast_u8s8, isa,
+                               sse_tile, pair, true, hash_xor);
+                if (!on_tile(hash_xor, micro_row0, micro_col0)) {
                     stop.store(1, std::memory_order_relaxed);
                     break;
                 }
@@ -535,14 +939,24 @@ int case33_test_fused_prepack_impl(int M, int N, int K, int rank) {
         return 3;
     }
 
-    std::vector<int8_t> ref_a;
-    std::vector<int8_t> ref_b;
-    prepack_a_all(noisy_a.data(), M, K, blocks_k, true, &ref_a);
-    prepack_b_all(noisy_b.data(), N, K, blocks_k, tile_cols, &ref_b);
-
     Case33GemmXor gemm;
     gemm.set_int8_mode(Case32Int8Mode::FastU8S8);
     gemm.set_prepack_mode(Case33PrepackMode::Fused);
+    if (!gemm.resolve_runtime_isa()) {
+        return 4;
+    }
+
+    /* The reference must pack A the way the resolved ISA expects: x86 u8s8
+     * kernels take A+128, ARM (DotProd/NEON) and scalar take signed A. Passing
+     * `true` unconditionally made the test fail on every ARM device. */
+    std::vector<int8_t> ref_a;
+    std::vector<int8_t> ref_b;
+    prepack_a_all(noisy_a.data(), M, K, blocks_k, gemm.fast_u8s8_active(), &ref_a);
+    prepack_b_all(noisy_b.data(), N, K, blocks_k, tile_cols, &ref_b);
+    if (gemm.tile16x4_active()) {
+        relayout_b_quarters(ref_b.data(), tile_cols, blocks_k);
+    }
+
     std::vector<int8_t> fused_b;
     std::vector<int8_t> fused_a;
     if (!gemm.prepare_job_b(M, N, K, &fused_b, nullptr, seed_b, rank)) {
@@ -599,15 +1013,39 @@ int case33_test_simd_parity() {
         scalar.run();
         const std::vector<uint32_t> expected = scalar.tile_xor();
 
+        const char *mode_name = mode == Case32Int8Mode::FastU8S8 ? "u8s8" : "exact s8s8";
         for (Case33Isa isa : {Case33Isa::Sse, Case33Isa::Avx2, Case33Isa::AvxVnni,
+                               Case33Isa::AvxVnniInt8, Case33Isa::Avx512Vnni, Case33Isa::Avx512Bw, Case33Isa::I8mm,
                                Case33Isa::DotProd, Case33Isa::Neon}) {
+            const char *isa_name = isa == Case33Isa::Sse          ? "SSSE3"
+                                   : isa == Case33Isa::Avx2       ? "AVX2"
+                                   : isa == Case33Isa::AvxVnni    ? "AVX-VNNI"
+                                   : isa == Case33Isa::AvxVnniInt8 ? "AVX-VNNI-INT8"
+                                   : isa == Case33Isa::Avx512Vnni ? "AVX512-VNNI"
+                                   : isa == Case33Isa::Avx512Bw   ? "AVX512-BW"
+                                   : isa == Case33Isa::I8mm       ? "I8MM"
+                                   : isa == Case33Isa::DotProd    ? "DotProd"
+                                                                  : "NEON";
             Case33GemmXor candidate;
             candidate.set_isa(isa);
             candidate.set_int8_mode(mode);
-            if (!candidate.resolve_runtime_isa()) continue;
+            if (!candidate.resolve_runtime_isa()) {
+                std::printf("[cpu] SIMD parity %-13s %-10s skipped (unavailable)\n", isa_name,
+                            mode_name);
+                continue;
+            }
             if (!candidate.init(kTestM, kTestN, K_DIM, a.data(), b.data())) return 1;
             candidate.run();
-            if (candidate.tile_xor() != expected) return 2;
+            const bool ok = candidate.tile_xor() == expected;
+            /* AVX512-BW has no vpsignb: exact s8s8 runs the AVX2 kernel per tile.
+             * AVX-VNNI-INT8 multiplies signed bytes directly in either mode. */
+            const char *note = isa == Case33Isa::Avx512Bw && mode != Case32Int8Mode::FastU8S8
+                                       ? " (uses AVX2 path)"
+                               : isa == Case33Isa::AvxVnniInt8 ? " (always s8s8)"
+                                                               : "";
+            std::printf("[cpu] SIMD parity %-13s %-10s %s%s\n", isa_name, mode_name,
+                        ok ? "matches scalar" : "MISMATCH", note);
+            if (!ok) return 2;
         }
     }
     return 0;
@@ -637,6 +1075,10 @@ bool Case33GemmXor::setup_dims_(int M, int N, int K) {
     return true;
 }
 
+bool Case33GemmXor::tile16x4_active() const {
+    return tile16x4_kernel(isa_used_, use_fast_u8s8_()) != Tile16x4::None;
+}
+
 bool Case33GemmXor::resolve_runtime_isa() {
     simd_error_[0] = '\0';
     return resolve_isa(isa_pref_, &isa_used_, simd_error_, sizeof(simd_error_));
@@ -655,7 +1097,28 @@ void Case33GemmXor::update_backend_label_() {
     const char *par = "serial";
 #endif
     const char *dot = use_fast ? "u8s8" : "exact s8s8";
-    if (isa_used_ == Case33Isa::AvxVnni) {
+    if (isa_used_ == Case33Isa::Avx512Vnni) {
+        std::snprintf(backend_buf_, sizeof(backend_buf_),
+                      "ukernel %s %dx%d 2D-par fused-K %s+XOR, AVX512-VNNI 8x16 KR=%d%s",
+                      par, kMacroM, kMacroN, dot, kKR, prepack);
+    } else if (isa_used_ == Case33Isa::Avx512Bw) {
+        std::snprintf(backend_buf_, sizeof(backend_buf_),
+                      "ukernel %s %dx%d 2D-par fused-K %s+XOR, AVX512-BW 16x16 (2x 8x16) KR=%d%s",
+                      par, kMacroM, kMacroN, dot, kKR, prepack);
+    } else if (tile16x4_active()) {
+        const Tile16x4 kernel = tile16x4_kernel(isa_used_, use_fast);
+        const bool int8 = kernel == Tile16x4::S8S8;
+        const bool vnni = kernel == Tile16x4::S8S8 || kernel == Tile16x4::U8S8;
+        const char *name = int8                            ? "AVX-VNNI-INT8"
+                           : kernel == Tile16x4::U8S8      ? "AVX-VNNI"
+                           : kernel == Tile16x4::Avx2U8S8  ? "AVX2"
+                                                           : "SSSE3";
+        std::snprintf(backend_buf_, sizeof(backend_buf_),
+                      "ukernel %s %dx%d 2D-par fused-K %s+XOR, %s 16x4 asm (16x16 hash tiles), "
+                      "%s KR=%d%s",
+                      par, kMacroM, kMacroN, int8 ? "s8s8" : dot, name,
+                      vnni ? "interleaved XOR" : "rows-outer", kKR, prepack);
+    } else if (isa_used_ == Case33Isa::AvxVnni) {
         std::snprintf(backend_buf_, sizeof(backend_buf_),
                       "ukernel %s %dx%d 2D-par fused-K %s+XOR, AVX-VNNI 8x16 KR=%d%s",
                       par, kMacroM, kMacroN, dot, kKR, prepack);
@@ -667,6 +1130,10 @@ void Case33GemmXor::update_backend_label_() {
         std::snprintf(backend_buf_, sizeof(backend_buf_),
                       "ukernel %s %dx%d 2D-par fused-K %s+XOR, SSSE3 %s/8x16tile KR=%d%s",
                       par, kMacroM, kMacroN, dot, sse_tile_name(sse_tile_), kKR, prepack);
+    } else if (isa_used_ == Case33Isa::I8mm) {
+        std::snprintf(backend_buf_, sizeof(backend_buf_),
+                      "ukernel %s %dx%d 2D-par fused-K exact s8s8+XOR, I8MM smmla 8x16 KR=%d%s",
+                      par, kMacroM, kMacroN, kKR, prepack);
     } else if (isa_used_ == Case33Isa::DotProd) {
         std::snprintf(backend_buf_, sizeof(backend_buf_),
                       "ukernel %s %dx%d 2D-par fused-K exact s8s8+XOR, DotProd 8x16 KR=%d%s",
@@ -848,7 +1315,8 @@ bool Case33GemmXor::prepare_job_b(int M, int N, int K, std::vector<int8_t> *b_bu
             return false;
         }
         const int8_t *b_row = b_buf->data();
-        if (!use_fast && (isa_used_ == Case33Isa::AvxVnni || isa_used_ == Case33Isa::Avx2 ||
+        if (!use_fast && (isa_used_ == Case33Isa::Avx512Vnni || isa_used_ == Case33Isa::Avx512Bw ||
+                          isa_used_ == Case33Isa::AvxVnni || isa_used_ == Case33Isa::Avx2 ||
                           isa_used_ == Case33Isa::Sse)) {
             for (size_t i = 0, count = static_cast<size_t>(K_) * N_; i < count; ++i) {
                 if (b_row[i] == INT8_MIN) {
@@ -871,6 +1339,14 @@ bool Case33GemmXor::prepare_job_b(int M, int N, int K, std::vector<int8_t> *b_bu
         } else {
             prepack_b_all(b_row, N_, K_, blocks_k_, N / kNR, &b_pre_);
             b_scan_ = b_pre_.data();
+        }
+    }
+    if (tile16x4_active()) {
+        relayout_b_quarters(b_scan_, N_ / kNR, blocks_k_);
+        if (use_fast) {
+            std::vector<int32_t> corrections;
+            build_corrections_16x4(b_comp_ms_, N_, blocks_k_, &corrections);
+            b_comp_ms_.swap(corrections);
         }
     }
     tile_xor_.clear();

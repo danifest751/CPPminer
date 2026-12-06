@@ -26,6 +26,7 @@
 #include "cp_share_witness.h"
 #include "plain_proof_kernel.cuh"
 #include "plain_proof_period.cuh"
+#include "cp_api.h"
 
 static_assert(CP_MT_THREADS == CP_WITNESS_BLOCK_CHUNKS,
               "share witness blocks must match the chunk-roots kernel fold width");
@@ -65,9 +66,20 @@ typedef struct {
     /* Signal-A sub-roots of the current attempt, kept for share proofs. */
     uint8_t*  d_a_subroots;
     size_t    a_subroots_cap;
+    /* One-row update: d_A_sig holds a persisting m-row signal, zeroed when first used (a_sig_m,
+     * 0 = none), and
+     * d_a_subroots its commitment under a_sub_key while a_sub_valid. */
+    int       a_sig_m;
+    int       a_sub_valid;
+    uint8_t   a_sub_key[32];
     uint8_t*  d_seed_a;
     uint8_t*  d_seed_b;
     uint8_t*  d_job_key;
+    /* Host copy of what d_job_key holds (written only when the key changes). */
+    uint8_t   job_key_dev[32];
+    int       job_key_dev_valid;
+    /* Signal-A root of the current attempt (share witness), written by cp_a_noise_seed_kernel. */
+    uint8_t*  d_a_root;
     int*      d_found;
     int*      d_out_t_rows;
     int*      d_out_t_cols;
@@ -90,9 +102,47 @@ static int g_period_gemm = 1;
 static int g_row_period_batch = CP_ROW_PERIOD_BATCH_DEFAULT;
 static int g_col_period_batch = CP_PERIOD_BATCH_DEFAULT;
 static int g_step_major_ap = 0; /* Case 10 default; main sets 1 for cuBLAS period */
-static int g_cutlass_fused = 0;
 /* Cert V3: bind Merkle roots with m/n before noise-seed chain. Set by begin_job. */
 static int g_salted = 1;
+
+/* CP_CUDA_PREP_ROWPOKE=0: regenerate and rehash the whole signal A every nonce instead of
+ * replacing one random row and rehashing its Merkle group (same scheme as the OpenCL prep). */
+static int gpu_prep_rowpoke_enabled(void)
+{
+    static int on = -1;
+    if(on < 0){
+        const char* v = getenv("CP_CUDA_PREP_ROWPOKE");
+        on = !(v && v[0] == '0');
+    }
+    return on;
+}
+
+/* CP_CUDA_PREP_CHECK=1: check the regenerated row against the host formula and the incremental
+ * commitment against a full rehash, every nonce. */
+static int gpu_prep_check_enabled(void)
+{
+    static int on = -1;
+    if(on < 0){
+        const char* v = getenv("CP_CUDA_PREP_CHECK");
+        on = v && v[0] == '1';
+    }
+    return on;
+}
+
+/* Something other than gpu_prepare_attempt_a wrote d_A_sig: the next attempt zeroes it again. */
+static void gpu_a_sig_invalidate(GpuCtx* g)
+{
+    g->a_sig_m = 0;
+    g->a_sub_valid = 0;
+}
+
+static inline uint64_t gpu_host_splitmix64(uint64_t x)
+{
+    x += 0x9E3779B97F4A7C15ULL;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+    return x ^ (x >> 31);
+}
 
 /* Zero-B job cache: signal B^T = 0; noisy B fixed for the job. */
 static struct {
@@ -107,12 +157,15 @@ static struct {
     uint8_t bt_root[32];
 } g_zero_b = {};
 
-/* Signal A commitment of the last prepared attempt (sub-roots stay in g0->d_a_subroots). */
+/* Signal A commitment of the last prepared attempt (root in g0->d_a_root, sub-roots in
+ * g0->d_a_subroots; both read when a share is proven). */
 static struct {
-    uint8_t root[32];
     int num_subroots;
     int valid;
 } g_attempt_a = {};
+
+/* A noise seed derivation: -1 untested, 1 on the device, 0 on the host (device result differed). */
+static int g_a_seed_mode = -1;
 
 static int zero_b_cache_matches(const uint8_t job_key[32], int m, int n)
 {
@@ -368,6 +421,15 @@ void cp_gpu_init(int* devs, int ndev)
         g->use_cublas_period = 0;
 #endif
         g->use_cutlass_fused = g_cutlass_fused;
+        {
+            cudaDeviceProp ap;
+            if(cudaGetDeviceProperties(&ap, g->dev) == cudaSuccess){
+                char pci[32];
+                snprintf(pci, sizeof(pci), "%04x:%02x:%02x.0", ap.pciDomainID, ap.pciBusID,
+                         ap.pciDeviceID);
+                cp_api_add_device(ap.name, pci);
+            }
+        }
         printf("[gpu] GPU%d OK (%s, blocking sync)\n", g->dev,
                g->use_cutlass_fused ? "CUTLASS fused period GEMM"
                : (g->use_cublas_period ? "cuBLAS int8 period GEMM"
@@ -419,9 +481,13 @@ void cp_gpu_shutdown(void)
         if(g->d_a_subroots) cudaFree(g->d_a_subroots);
         g->d_a_subroots = nullptr;
         g->a_subroots_cap = 0;
+        gpu_a_sig_invalidate(g);
         if(g->d_seed_a) cudaFree(g->d_seed_a);
         if(g->d_seed_b) cudaFree(g->d_seed_b);
         if(g->d_job_key) cudaFree(g->d_job_key);
+        if(g->d_a_root) cudaFree(g->d_a_root);
+        g->d_a_root = nullptr;
+        g->job_key_dev_valid = 0;
         g->merkle_roots_cap = 0;
         if(g->d_found) cudaFree(g->d_found);
         if(g->d_out_t_rows) cudaFree(g->d_out_t_rows);
@@ -472,6 +538,8 @@ static void ensure_buffers(GpuCtx* g, int m, int n)
         CU_CHECK(cudaMalloc(&g->d_seed_a, 32));
         CU_CHECK(cudaMalloc(&g->d_seed_b, 32));
         CU_CHECK(cudaMalloc(&g->d_job_key, 32));
+        CU_CHECK(cudaMalloc(&g->d_a_root, 32));
+        g->job_key_dev_valid = 0;
     }
     if(merkle_need > g->merkle_roots_cap){
         if(g->d_merkle_roots) cudaFree(g->d_merkle_roots);
@@ -601,6 +669,7 @@ static void gpu_upload_rowmajor_noisy(
     size_t szAp = (size_t)m * K_DIM;
     size_t szBpT = (size_t)n * K_DIM;
     ensure_bt_sig(g, szBpT);
+    gpu_a_sig_invalidate(g);
     CU_CHECK(cudaMemcpy(g->d_A_sig, h_a, szAp, cudaMemcpyHostToDevice));
     CU_CHECK(cudaMemcpy(g->d_Bt_sig, h_b, szBpT, cudaMemcpyHostToDevice));
     if(g_step_major_ap){
@@ -802,7 +871,17 @@ static void cp_gpu_merkle_finish_root(
     CU_CHECK(cudaGetLastError());
 }
 
+/* d_job_key <- job_key, written only when it changes (once per job). */
+static void gpu_set_job_key(GpuCtx* g, const uint8_t job_key[32])
+{
+    if(g->job_key_dev_valid && memcmp(g->job_key_dev, job_key, 32) == 0) return;
+    CU_CHECK(cudaMemcpy(g->d_job_key, job_key, 32, cudaMemcpyHostToDevice));
+    memcpy(g->job_key_dev, job_key, 32);
+    g->job_key_dev_valid = 1;
+}
+
 /* Keyed Merkle root of d_mat. d_mat may be NULL with raw_len 0 for an all-zero matrix.
+ * The root is left in d_merkle_roots[0..31]; out (may be NULL) also receives a host copy.
  * With subroots_out (device or host), also returns the per-CP_MT_THREADS-chunk sub-roots
  * the finish pass folds in place; *out_num_subroots is 0 when the matrix is a single chunk. */
 static int gpu_matrix_keyed_hash_ex(GpuCtx* g, const int8_t* d_mat,
@@ -814,15 +893,18 @@ static int gpu_matrix_keyed_hash_ex(GpuCtx* g, const int8_t* d_mat,
     int num_chunks = (int)(pad_len / 1024);
     if(out_num_subroots) *out_num_subroots = 0;
     if(num_chunks == 1){
+        uint8_t root[32];
         uint8_t* tmp = (uint8_t*)calloc(1, pad_len);
         if(!tmp) return -1;
         if(d_mat && raw_len > 0)
             CU_CHECK(cudaMemcpy(tmp, d_mat, raw_len, cudaMemcpyDeviceToHost));
-        pearl_keyed_matrix_digest(tmp, pad_len, job_key, out);
+        pearl_keyed_matrix_digest(tmp, pad_len, job_key, root);
         free(tmp);
+        CU_CHECK(cudaMemcpy(g->d_merkle_roots, root, 32, cudaMemcpyHostToDevice));
+        if(out) memcpy(out, root, 32);
         return 0;
     }
-    CU_CHECK(cudaMemcpy(g->d_job_key, job_key, 32, cudaMemcpyHostToDevice));
+    gpu_set_job_key(g, job_key);
     {
         int num_subroots = (num_chunks + CP_MT_THREADS - 1) / CP_MT_THREADS;
         cp_keyed_chunk_roots_kernel<<<num_subroots, CP_MT_THREADS, CP_MT_SMEM_BYTES>>>(
@@ -836,8 +918,10 @@ static int gpu_matrix_keyed_hash_ex(GpuCtx* g, const int8_t* d_mat,
         }
         cp_gpu_merkle_finish_root(g->d_job_key, g->d_merkle_roots, num_subroots);
     }
-    CU_CHECK(cudaDeviceSynchronize());
-    CU_CHECK(cudaMemcpy(out, g->d_merkle_roots, 32, cudaMemcpyDeviceToHost));
+    if(out){
+        CU_CHECK(cudaDeviceSynchronize());
+        CU_CHECK(cudaMemcpy(out, g->d_merkle_roots, 32, cudaMemcpyDeviceToHost));
+    }
     return 0;
 }
 
@@ -847,6 +931,71 @@ static int gpu_matrix_keyed_hash(GpuCtx* g, const int8_t* d_mat,
 {
     return gpu_matrix_keyed_hash_ex(g, d_mat, raw_len, pad_len, job_key, out,
                                     nullptr, cudaMemcpyDeviceToDevice, nullptr);
+}
+
+/* Signal A changed only inside sub-root group `group` (CP_MT_THREADS chunks): recompute that
+ * sub-root into d_a_subroots and reduce a copy of all sub-roots to the root (left in
+ * d_merkle_roots[0..31]; out, if not NULL, gets a host copy). */
+static int gpu_rehash_a_group(GpuCtx* g, size_t raw_len, size_t pad_len,
+                              const uint8_t job_key[32], int group, uint8_t out[32])
+{
+    const int num_chunks = (int)(pad_len / 1024);
+    const int num_subroots = (num_chunks + CP_MT_THREADS - 1) / CP_MT_THREADS;
+    if(num_chunks <= 1 || group < 0 || group >= num_subroots) return -1;
+    gpu_set_job_key(g, job_key);
+    cp_keyed_chunk_roots_kernel<<<1, CP_MT_THREADS, CP_MT_SMEM_BYTES>>>(
+        (const uint8_t*)g->d_A_sig, raw_len, pad_len, g->d_job_key,
+        g->d_a_subroots, num_chunks, group);
+    CU_CHECK(cudaGetLastError());
+    /* The finish pass folds in place: run it on a copy of the stored sub-roots. */
+    CU_CHECK(cudaMemcpy(g->d_merkle_roots, g->d_a_subroots, (size_t)num_subroots * 32,
+                        cudaMemcpyDeviceToDevice));
+    cp_gpu_merkle_finish_root(g->d_job_key, g->d_merkle_roots, num_subroots);
+    CU_CHECK(cudaGetLastError());
+    if(out){
+        CU_CHECK(cudaDeviceSynchronize());
+        CU_CHECK(cudaMemcpy(out, g->d_merkle_roots, 32, cudaMemcpyDeviceToHost));
+    }
+    return 0;
+}
+
+/* A noise seed from the root in d_merkle_roots[0..31] into d_seed_a (noise kernels), d_a_key8 (the
+ * scan's jackpot key) and d_a_root (share witness), on the device. The first derivation in a process
+ * (and every one with CP_CUDA_PREP_CHECK=1) is compared with the host formula; on a mismatch the
+ * host derives it from then on (root read, seed written). */
+static int gpu_derive_a_noise_seed(GpuCtx* g, int m)
+{
+    if(g_a_seed_mode != 0){
+        CpSeedWords bw;
+        memcpy(bw.w, g_zero_b.b_noise_seed, 32);   /* little-endian words, as d_b3_load32 */
+        cp_a_noise_seed_kernel<<<1, 1>>>(g->d_merkle_roots, (uint32_t)m, g_salted ? 1 : 0, bw,
+                                         g->d_seed_a, (uint8_t*)g->d_a_key8, g->d_a_root);
+        CU_CHECK(cudaGetLastError());
+        if(g_a_seed_mode > 0 && !gpu_prep_check_enabled())
+            return 0;
+        uint8_t root[32], dev[32], host[32];
+        CU_CHECK(cudaMemcpy(root, g->d_a_root, 32, cudaMemcpyDeviceToHost));
+        CU_CHECK(cudaMemcpy(dev, g->d_a_key8, 32, cudaMemcpyDeviceToHost));
+        pearl_a_noise_seed_from_hash(g_zero_b.b_noise_seed, root, (uint32_t)m, g_salted, host);
+        const int same = memcmp(dev, host, 32) == 0;
+        if(!same || gpu_prep_check_enabled()){
+            printf("[gpu-prep] device A noise seed check: %s\n",
+                   same ? "identical" : "MISMATCH, deriving it on the host from now on");
+            fflush(stdout);
+        }
+        if(same){
+            g_a_seed_mode = 1;
+            return 0;
+        }
+        g_a_seed_mode = 0;
+    }
+    uint8_t root[32], seed[32];
+    CU_CHECK(cudaMemcpy(root, g->d_merkle_roots, 32, cudaMemcpyDeviceToHost));
+    pearl_a_noise_seed_from_hash(g_zero_b.b_noise_seed, root, (uint32_t)m, g_salted, seed);
+    CU_CHECK(cudaMemcpy(g->d_seed_a, seed, 32, cudaMemcpyHostToDevice));
+    CU_CHECK(cudaMemcpy(g->d_a_key8, seed, 32, cudaMemcpyHostToDevice));
+    CU_CHECK(cudaMemcpy(g->d_a_root, root, 32, cudaMemcpyHostToDevice));
+    return 0;
 }
 
 static uint64_t cp_gpu_fresh_rng_seed(void)
@@ -880,6 +1029,7 @@ static int gpu_prepare_noisy_matrices(
 
     CU_CHECK(cudaSetDevice(g->dev));
     ensure_bt_sig(g, szBpT);
+    gpu_a_sig_invalidate(g);
 
     t_total = cp_now_sec();
 
@@ -991,44 +1141,109 @@ static int gpu_prepare_job_b(GpuCtx* g, const uint8_t job_key[32], int m, int n)
     return cp_job_should_cancel() ? -1 : 0;
 }
 
-/* Per-nonce: random A + hash + A-side noise into d_Ap. Reuses cached b_noise_seed. */
+/* Per-nonce: random A + hash + A-side noise into d_Ap. Reuses cached b_noise_seed.
+ * Leaves the scan's jackpot key in d_a_key8 and the witness root in d_a_root; in the steady state
+ * the only host-device traffic is kernel launches. */
 static int gpu_prepare_attempt_a(GpuCtx* g, uint64_t rng_seed, const uint8_t job_key[32],
-                                 int m, int n, uint8_t a_key_out[32])
+                                 int m, int n)
 {
     size_t szAp = (size_t)m * K_DIM;
     size_t pad_a = (szAp + 1023) / 1024 * 1024;
     const int tpb = 256;
     int total_a = m * K_DIM;
-    uint8_t hash_a[32];
     double t_step, t_total;
 
     CU_CHECK(cudaSetDevice(g->dev));
     t_total = cp_now_sec();
     g_attempt_a.valid = 0;
 
+    /* Only one random row changes per nonce: the values the full generator gives that row for
+     * this nonce's seed. The rest keeps earlier nonces' rows, zero until written. */
+    const int incremental = gpu_prep_rowpoke_enabled() && m > 0 &&
+                            (K_DIM % 1024) == 0 && pad_a == szAp && pad_a / 1024 > 1;
+    uint32_t row = 0;
     t_step = cp_now_sec();
-    cp_gen_random_matrix_kernel<<<(total_a + tpb - 1) / tpb, tpb>>>(
-        rng_seed, 0, total_a, g->d_A_sig);
+    if(!incremental){
+        cp_gen_random_matrix_kernel<<<(total_a + tpb - 1) / tpb, tpb>>>(
+            rng_seed, 0, total_a, g->d_A_sig);
+        g->a_sig_m = m;
+        g->a_sub_valid = 0;
+    } else {
+        if(g->a_sig_m != m){
+            CU_CHECK(cudaMemset(g->d_A_sig, 0, szAp));
+            g->a_sig_m = m;
+            g->a_sub_valid = 0;
+        }
+        row = (uint32_t)(gpu_host_splitmix64(rng_seed ^ 0xD1B54A32D192ED03ULL) % (uint64_t)m);
+        cp_gen_random_range_kernel<<<(K_DIM + tpb - 1) / tpb, tpb>>>(
+            rng_seed, 0, (int)row * K_DIM, K_DIM, g->d_A_sig);
+    }
     CU_CHECK(cudaGetLastError());
     CU_CHECK(cudaDeviceSynchronize());
-    printf("[gpu-prep] random A gen %.3fs\n", cp_now_sec() - t_step);
+    if(incremental)
+        printf("[gpu-prep] random A row %u %.3fs\n", row, cp_now_sec() - t_step);
+    else
+        printf("[gpu-prep] random A gen %.3fs\n", cp_now_sec() - t_step);
     fflush(stdout);
+
+    if(incremental && gpu_prep_check_enabled()){
+        /* Compare the GPU row with the host formula of the full generator. */
+        int8_t* got = (int8_t*)malloc(K_DIM);
+        if(!got) return -1;
+        CU_CHECK(cudaMemcpy(got, g->d_A_sig + (size_t)row * K_DIM, K_DIM, cudaMemcpyDeviceToHost));
+        int bad = 0;
+        for(int j = 0; j < K_DIM; j++){
+            const uint64_t idx = (uint64_t)row * K_DIM + (uint64_t)j;
+            const uint64_t sv = gpu_host_splitmix64(rng_seed ^ (idx * 0x9E3779B97F4A7C15ULL));
+            bad += got[j] != (int8_t)((int)((sv >> 32) % 128u) - 64);
+        }
+        free(got);
+        printf("[gpu-prep] GPU row %u check: %s\n", row, bad ? "MISMATCH" : "identical");
+        fflush(stdout);
+        if(bad) return -1;
+    }
 
     if(cp_job_should_cancel()) return -1;
 
     t_step = cp_now_sec();
-    if(gpu_matrix_keyed_hash_ex(g, g->d_A_sig, szAp, pad_a, job_key, hash_a,
-                                g->d_a_subroots, cudaMemcpyDeviceToDevice,
-                                &g_attempt_a.num_subroots) != 0)
-        return -1;
-    memcpy(g_attempt_a.root, hash_a, 32);
-    g_attempt_a.valid = 1;
-    printf("[gpu-prep] keyed hash A %.3fs\n", cp_now_sec() - t_step);
+    if(!incremental || !g->a_sub_valid || memcmp(g->a_sub_key, job_key, 32) != 0){
+        /* First attempt or new job key (the hash is keyed): commit the whole signal. */
+        g->a_sub_valid = 0;
+        if(gpu_matrix_keyed_hash_ex(g, g->d_A_sig, szAp, pad_a, job_key, nullptr,
+                                    g->d_a_subroots, cudaMemcpyDeviceToDevice,
+                                    &g_attempt_a.num_subroots) != 0)
+            return -1;
+        CU_CHECK(cudaDeviceSynchronize());
+        if(g_attempt_a.num_subroots > 0){
+            g->a_sub_valid = 1;
+            memcpy(g->a_sub_key, job_key, 32);
+        }
+        printf("[gpu-prep] keyed hash A %.3fs\n", cp_now_sec() - t_step);
+    } else {
+        const int group = (int)(((size_t)row * K_DIM / 1024) / CP_MT_THREADS);
+        const int check = gpu_prep_check_enabled();
+        uint8_t hash_a[32];
+        if(gpu_rehash_a_group(g, szAp, pad_a, job_key, group, check ? hash_a : nullptr) != 0)
+            return -1;
+        CU_CHECK(cudaDeviceSynchronize());
+        printf("[gpu-prep] keyed hash A (group %d) %.3fs\n", group, cp_now_sec() - t_step);
+        if(check){
+            /* Full commitment (also refreshes the stored sub-roots) against the incremental root. */
+            uint8_t full[32];
+            int nsub = 0;
+            if(gpu_matrix_keyed_hash_ex(g, g->d_A_sig, szAp, pad_a, job_key, full,
+                                        g->d_a_subroots, cudaMemcpyDeviceToDevice, &nsub) != 0)
+                return -1;
+            const int same = memcmp(full, hash_a, 32) == 0 && nsub == g_attempt_a.num_subroots;
+            printf("[gpu-prep] incremental commitment check (row %u): %s\n", row,
+                   same ? "identical" : "MISMATCH");
+            if(!same) return -1;
+        }
+    }
     fflush(stdout);
 
-    pearl_a_noise_seed_from_hash(g_zero_b.b_noise_seed, hash_a, (uint32_t)m, g_salted,
-                                 a_key_out);
-    CU_CHECK(cudaMemcpy(g->d_seed_a, a_key_out, 32, cudaMemcpyHostToDevice));
+    if(gpu_derive_a_noise_seed(g, m) != 0) return -1;
+    g_attempt_a.valid = 1;
 
     t_step = cp_now_sec();
     gpu_noise_generate_a(g, m);
@@ -1091,6 +1306,7 @@ int cp_gpu_run_alignment_tests(int dev, int m, int n)
     GpuCtx* g = &g_gpus[0];
     ensure_buffers(g, m, n);
     ensure_bt_sig(g, szBpT);
+    gpu_a_sig_invalidate(g);
     CU_CHECK(cudaSetDevice(g->dev));
 
     t0 = cp_now_sec();
@@ -1162,6 +1378,7 @@ int cp_gpu_run_alignment_tests(int dev, int m, int n)
     {
         uint8_t gpu_digest[32], cpu_digest[32];
         cp_test_perm_hash_kernel<<<1, 1>>>(0, g->d_seed_a, g->d_job_key);
+        g->job_key_dev_valid = 0;   /* d_job_key used as scratch output */
         CU_CHECK(cudaGetLastError());
         CU_CHECK(cudaDeviceSynchronize());
         CU_CHECK(cudaMemcpy(gpu_digest, g->d_job_key, 32, cudaMemcpyDeviceToHost));
@@ -1716,12 +1933,17 @@ static int gpu_scan_device_period(
 
     if(out_tiles_scanned) *out_tiles_scanned = 0;
 
-    printf("[gpu] plain_proof period-GEMM scan %dx%d periods "
-           "(row_batch=%d col_batch=%d, %d hash tiles), difficulty scaled by %llu\n",
-           row_periods, col_periods, g_row_period_batch, g_col_period_batch,
-           total_tiles,
-           (unsigned long long)cp_jackpot_scale_factor());
-    fflush(stdout);
+    /* The scan setup is the same for every attempt: log it once. */
+    static bool scan_logged = false;
+    if(!scan_logged){
+        scan_logged = true;
+        printf("[gpu] plain_proof period-GEMM scan %dx%d periods "
+               "(row_batch=%d col_batch=%d, %d hash tiles), difficulty scaled by %llu\n",
+               row_periods, col_periods, g_row_period_batch, g_col_period_batch,
+               total_tiles,
+               (unsigned long long)cp_jackpot_scale_factor());
+        fflush(stdout);
+    }
 
     for(int rpi0 = 0; rpi0 < row_periods && !found; rpi0 += g_row_period_batch){
         if(cp_job_should_cancel()){
@@ -1807,10 +2029,15 @@ static int gpu_scan_device(
 
     if(out_tiles_scanned) *out_tiles_scanned = 0;
 
-    printf("[gpu] plain_proof scan %dx%d hash tiles, difficulty scaled by %llu\n",
-           row_parts, col_parts, (unsigned long long)cp_jackpot_scale_factor());
-    //printf("[gpu] jackpot target LE: %08X %08X ...\n", bound[0], bound[1]);
-    fflush(stdout);
+    /* The scan setup is the same for every attempt: log it once. */
+    static bool scan_logged = false;
+    if(!scan_logged){
+        scan_logged = true;
+        printf("[gpu] plain_proof scan %dx%d hash tiles, difficulty scaled by %llu\n",
+               row_parts, col_parts, (unsigned long long)cp_jackpot_scale_factor());
+        //printf("[gpu] jackpot target LE: %08X %08X ...\n", bound[0], bound[1]);
+        fflush(stdout);
+    }
 
     for(int rp0 = 0; rp0 < row_parts && !found; rp0 += batch){
         if(cp_job_should_cancel()){
@@ -1921,7 +2148,6 @@ int cp_gpu_mine_attempt(
     (void)h_Bt_sig;
     const double attempt_t0 = cp_now_sec();
     size_t szAp = (size_t)m * K_DIM;
-    uint8_t a_key_local[32];
     const uint8_t* scan_key = a_key;
     int zero = 0;
 
@@ -1945,23 +2171,20 @@ int cp_gpu_mine_attempt(
             if(gpu_prepare_job_b(g0, job_key, m, n) != 0)
                 return -1;
         }
-        if(gpu_prepare_attempt_a(g0, cp_gpu_fresh_rng_seed(), job_key, m, n,
-                                 a_key_local) != 0)
+        /* Jackpot key: written to g0->d_a_key8 by the prep (no host copy). */
+        if(gpu_prepare_attempt_a(g0, cp_gpu_fresh_rng_seed(), job_key, m, n) != 0)
             return -1;
-        scan_key = a_key_local;
-        uint32_t a_key32[8];
-        memcpy(a_key32, scan_key, 32);
+        scan_key = nullptr;
         CU_CHECK(cudaSetDevice(g0->dev));
-        CU_CHECK(cudaMemcpy(g0->d_a_key8, a_key32, 32, cudaMemcpyHostToDevice));
-        CU_CHECK(cudaMemcpy(g0->d_found, &zero, sizeof(int), cudaMemcpyHostToDevice));
+        CU_CHECK(cudaMemset(g0->d_found, 0, sizeof(int)));
         for(int i = 1; i < g_ngpu; i++){
             GpuCtx* g = &g_gpus[i];
             ensure_buffers(g, m, n);
             CU_CHECK(cudaSetDevice(g->dev));
             CU_CHECK(cudaMemcpy(g->d_Ap, g0->d_Ap, szAp, cudaMemcpyDeviceToDevice));
             /* d_BpT already mirrored in gpu_prepare_job_b. */
-            CU_CHECK(cudaMemcpy(g->d_a_key8, a_key32, 32, cudaMemcpyHostToDevice));
-            CU_CHECK(cudaMemcpy(g->d_found, &zero, sizeof(int), cudaMemcpyHostToDevice));
+            CU_CHECK(cudaMemcpyPeer(g->d_a_key8, g->dev, g0->d_a_key8, g0->dev, 32));
+            CU_CHECK(cudaMemset(g->d_found, 0, sizeof(int)));
         }
     }
 
@@ -2045,7 +2268,7 @@ int cp_gpu_fetch_share_witness(int t_rows, int t_cols, int tile_layout, CpShareW
         CU_CHECK(cudaMemcpy(w->a_subroots, g0->d_a_subroots, bytes, cudaMemcpyDeviceToHost));
         w->a_num_subroots = (size_t)g_attempt_a.num_subroots;
     }
-    memcpy(w->a_root, g_attempt_a.root, 32);
+    CU_CHECK(cudaMemcpy(w->a_root, g0->d_a_root, 32, cudaMemcpyDeviceToHost));
 
     if(g_zero_b.bt_num_subroots > 0){
         size_t bytes = (size_t)g_zero_b.bt_num_subroots * 32;

@@ -3,7 +3,9 @@
 #include "case32_layout.hpp"
 #include "case32_prepack.hpp"
 #include "cp_config.h"
+#include "cp_noise.h"
 
+#include <cctype>
 #include <cstdio>
 #include <cerrno>
 #include <cstdlib>
@@ -154,6 +156,34 @@ int amd_wmma_arch(const std::string &device_name) {
     return 0;
 }
 
+/* AMD GCN up to gfx8 (no int8 dot instructions at all): ROCm/PAL report "gfx803",
+   the Windows driver and Mesa report the chip name ("Ellesmere", "polaris10", ...). */
+bool amd_gcn_pre_gfx9(const std::string &device_name) {
+    std::string n = device_name;
+    for (char &c : n) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    const size_t pos = n.find("gfx");
+    if (pos != std::string::npos && pos + 3 < n.size()) {
+        /* Three digits after "gfx" starting with 6..8: gfx6xx-gfx8xx. */
+        const size_t end = n.find_first_not_of("0123456789abcdef", pos + 3);
+        const size_t ndig = (end == std::string::npos ? n.size() : end) - (pos + 3);
+        const char d = n[pos + 3];
+        return ndig == 3 && d >= '6' && d <= '8';
+    }
+    static const char *const kChips[] = {
+            "polaris", "ellesmere", "baffin", "lexa", "fiji", "tonga", "iceland",
+            "topaz", "carrizo", "stoney", "hawaii", "bonaire", "tahiti", "pitcairn",
+            "capeverde", "cape verde", "oland", "hainan", "kalindi", "mullins", "spectre",
+            "spooky", "kaveri", "kabini", "vegam"};
+    for (const char *chip : kChips) {
+        if (n.find(chip) != std::string::npos) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /* Build ordered candidate list. issue_mode==1 (broadcast) is handled by caller. */
 std::vector<Case32OclDotBackend> select_dot_backends(Case32OclDotPolicy policy, bool vendor_amd,
                                                      bool has_khr, int wmma_arch) {
@@ -246,12 +276,23 @@ void Case33GemmOcl::set_issue_broadcast(int on) {
     issue_mode_ = on ? 1 : 0;
 }
 
-void Case33GemmOcl::set_cpm_int(int on) {
-    use_cpm_int_ = on != 0;
+const char *Case33GemmOcl::cpm_type_name() const {
+    switch (resolved_cpm_type_) {
+    case Case32OclCpmType::Int:
+        return "int";
+    case Case32OclCpmType::Mad24:
+        return "mad24";
+    default:
+        return "float";
+    }
 }
 
 void Case33GemmOcl::set_use_lds(int on) {
     use_lds_ = on != 0;
+}
+
+void Case33GemmOcl::set_double_buffer(int on) {
+    double_buffer_ = on != 0;
 }
 
 Case33GemmOcl::~Case33GemmOcl() {
@@ -315,9 +356,12 @@ bool Case33GemmOcl::build_kernel_(const char *kernel_cl_path) {
         const bool force_ext = backend == Case32OclDotBackend::KhrDpiForce;
         const bool scalar = backend == Case32OclDotBackend::Scalar;
         const bool use_wmma = backend == Case32OclDotBackend::Wmma;
-        bool wmma_ksplit_forced = false; /* CP_OCL_WMMA_G12_KSPLIT set: no auto switch */
         const bool use_dpas = backend == Case32OclDotBackend::Dpas;
-        const char *label = dot_backend_label(backend, issue_mode_, use_cpm_int_);
+        const bool gcn =
+                scalar && resolved_cpm_type_ == Case32OclCpmType::Mad24 && issue_mode_ != 2;
+        const bool cpm_int = resolved_cpm_type_ == Case32OclCpmType::Int;
+        const char *label = gcn ? "scalar mad24 (no int8 dot)"
+                                : dot_backend_label(backend, issue_mode_, cpm_int);
 
         if (use_dpas && !configure_dpas_(label)) {
             return false;
@@ -355,7 +399,6 @@ bool Case33GemmOcl::build_kernel_(const char *kernel_cl_path) {
             if (const char *ks = std::getenv("CP_OCL_WMMA_G12_KSPLIT")) {
                 if (ks[0]) {
                     wmma_g12_ksplit_ = std::atoi(ks) ? 1 : 0;
-                    wmma_ksplit_forced = true;
                 }
             }
             /* Wave sub-tile width: 64 (64x64, 4 waves per 128x128 block) or 32 (64x32, 8 waves,
@@ -389,16 +432,37 @@ bool Case33GemmOcl::build_kernel_(const char *kernel_cl_path) {
         build_opts += " -DCASE32_WI_ROWMAJOR=" +
                       std::to_string(case32::wi_row_major() ? 1 : 0);
         build_opts += use_lds_ ? " -DCASE32_USE_LDS=1" : " -DCASE32_USE_LDS=0";
+        build_opts += double_buffer_ ? " -DCASE32_PIPELINE=1" : " -DCASE32_PIPELINE=0";
         /* WMMA and DPAS launch their own work-group shapes (waves x 32 /
            sub-groups x sub-group size). */
         const int reqd_wg = use_dpas ? dpas_wg_size_ : (use_wmma ? wmma_wg_size_ : reqd_wg_size_);
         if (reqd_wg > 0) {
             build_opts += " -DCASE32_REQD_WG=" + std::to_string(reqd_wg);
         }
+        if (const64_) {
+            build_opts += " -DCASE32_UNSIGNED=1";   /* constant-64 operands: u8 dot forms */
+        }
         /* Scalar/cpm nest: never let the compiler auto-enable KHR DPI (case36 / beignet-fix). */
-        if (scalar) {
+        if (gcn) {
+            build_opts += " -DCASE32_NO_DPI=1 -DCASE32_GCN_MAD24=1";
+            /* Variant knobs for tuning on hardware: k-loop unroll (1 or 4) and plain
+               a*b+c instead of mad24(). */
+            if (const char *v = std::getenv("CP_OCL_GCN_KUNROLL")) {
+                if (v[0]) {
+                    build_opts += " -DCASE32_GCN_KUNROLL=" + std::to_string(std::atoi(v));
+                }
+            }
+            if (const char *v = std::getenv("CP_OCL_GCN_PLAIN")) {
+                if (v[0] && std::atoi(v) != 0) {
+                    build_opts += " -DCASE32_GCN_PLAIN_MUL=1";
+                }
+            }
+            std::printf("[ocl] GCN kernel options:%s\n",
+                        build_opts.substr(build_opts.find(" -DCASE32_GCN_MAD24")).c_str());
+            std::fflush(stdout);
+        } else if (scalar) {
             build_opts += " -DCASE32_NO_DPI=1";
-            if (use_cpm_int_) {
+            if (cpm_int) {
                 build_opts += " -DCASE32_CPM_INT=1";
             }
             if (issue_mode_ == 2) {
@@ -475,7 +539,9 @@ bool Case33GemmOcl::build_kernel_(const char *kernel_cl_path) {
             using_integer_dot_ = use_dot;
             using_asm_dot_ = use_asm;
             using_builtin_dot_ = use_builtin || use_sudot;
-            using_cpm_ = scalar && issue_mode_ != 2;
+            using_cpm_ = scalar && !gcn && issue_mode_ != 2;
+            using_gcn_ = gcn;
+            cpm_type_used_ = scalar && issue_mode_ != 2;
             std::snprintf(dpi_status_, sizeof(dpi_status_), "%s: OK", status_label);
             return true;
         };
@@ -497,12 +563,16 @@ bool Case33GemmOcl::build_kernel_(const char *kernel_cl_path) {
                         " -DHASH_NR=" + std::to_string(case32::hash_tile_nr()) +
                         " -DCASE32_COALESCE=1 -DCASE32_WI_ROWMAJOR=" +
                         std::to_string(case32::wi_row_major() ? 1 : 0) +
-                        (use_lds_ ? " -DCASE32_USE_LDS=1" : " -DCASE32_USE_LDS=0");
+                        (use_lds_ ? " -DCASE32_USE_LDS=1" : " -DCASE32_USE_LDS=0") +
+                        (double_buffer_ ? " -DCASE32_PIPELINE=1" : " -DCASE32_PIPELINE=0");
                 if (issue_mode_ == 2) {
                     build_opts2 += " -DCASE32_FORCE_PACKED=1";
                 }
                 if (reqd_wg_size_ > 0) {
                     build_opts2 += " -DCASE32_REQD_WG=" + std::to_string(reqd_wg_size_);
+                }
+                if (const64_) {
+                    build_opts2 += " -DCASE32_UNSIGNED=1";
                 }
                 if (ocl_.build_program_from_file(kernel_cl_path, build_opts2.c_str(), true)) {
                     return adopt_kernel(label);
@@ -562,38 +632,28 @@ bool Case33GemmOcl::build_kernel_(const char *kernel_cl_path) {
             return true;
         }
 
-        if (!ocl_.safe_build_program_from_file(kernel_cl_path, build_opts.c_str())) {
+        /* Auto mode probes the AMD dot builtins first; on GPUs/drivers without them
+           (Polaris, older drivers) the failure is expected, so report one line instead
+           of the compiler log. CP_OCL_BUILD_LOG=1 shows the full log. */
+        const char *show_log = std::getenv("CP_OCL_BUILD_LOG");
+        const bool probe_quiet = (use_sudot || use_builtin || use_asm) &&
+                                 dot_policy_ == Case32OclDotPolicy::Auto &&
+                                 !(show_log && show_log[0] && std::atoi(show_log) != 0);
+        if (!ocl_.safe_build_program_from_file(kernel_cl_path, build_opts.c_str(), probe_quiet)) {
             std::snprintf(dpi_status_, sizeof(dpi_status_), "%s: BUILD FAILED", label);
+            if (probe_quiet) {
+                std::printf("[ocl] %s: not supported by this GPU/driver, trying the next "
+                            "kernel\n", label);
+                std::fflush(stdout);
+            }
             return false;
         }
         if (use_wmma) {
-            /* gfx11 is verified on hardware: self-test on request (CP_OCL_WMMA_SELFTEST=1).
-               gfx12 always runs it before mining; if the compiled k mapping fails and the
-               other one passes, rebuild with that one; if neither passes, the caller falls
-               back to sudot4. */
             const char *st = std::getenv("CP_OCL_WMMA_SELFTEST");
             const bool want_test = (st && st[0] && std::strcmp(st, "0") != 0) || wmma_arch_ == 12;
-            if (want_test) {
-                int pass_mask = 0;
-                bool ok = run_wmma_selftest_(&pass_mask);
-                const int other = 1 - wmma_g12_ksplit_;
-                if (!ok && wmma_arch_ == 12 && !wmma_ksplit_forced && (pass_mask & (1 << other))) {
-                    std::printf("[ocl] WMMA gfx12: switching to ksplit=%d (passed the self-test)\n",
-                                other);
-                    std::fflush(stdout);
-                    wmma_g12_ksplit_ = other;
-                    const std::string key = " -DCASE32_WMMA_G12_KSPLIT=";
-                    const size_t at = build_opts.find(key);
-                    if (at != std::string::npos) {
-                        build_opts[at + key.size()] = static_cast<char>('0' + other);
-                    }
-                    ok = ocl_.safe_build_program_from_file(kernel_cl_path, build_opts.c_str()) &&
-                         run_wmma_selftest_();
-                }
-                if (!ok) {
-                    std::snprintf(dpi_status_, sizeof(dpi_status_), "%s: SELF-TEST FAILED", label);
-                    return false;
-                }
+            if (want_test && !run_wmma_selftest_()) {
+                std::snprintf(dpi_status_, sizeof(dpi_status_), "%s: SELF-TEST FAILED", label);
+                return false;
             }
             char wl[160];
             std::snprintf(wl, sizeof(wl), "%s (gfx%d layout%s%s, wave 64x%d, %d WIs)", label, wmma_arch_,
@@ -607,6 +667,26 @@ bool Case33GemmOcl::build_kernel_(const char *kernel_cl_path) {
 
     const bool vendor_is_amd = ocl_.vendor_name.find("AMD") != std::string::npos ||
                                ocl_.vendor_name.find("Advanced Micro") != std::string::npos;
+
+    /* --ocl-cpm-type auto: GCN gfx6-8 have no int8 dot instructions, so the build falls
+       through to the scalar backend; there use the direct mad24 nest (the float cpm panel
+       spills on gfx803). Only with --ocl-issue auto; broadcast keeps the float panel.
+       CP_OCL_GCN=1/0 overrides the GCN detection. */
+    resolved_cpm_type_ = cpm_type_;
+    if (cpm_type_ == Case32OclCpmType::Auto) {
+        bool gcn_auto = vendor_is_amd && amd_gcn_pre_gfx9(ocl_.device_name);
+        if (const char *g = std::getenv("CP_OCL_GCN")) {
+            if (g[0]) {
+                gcn_auto = std::atoi(g) != 0;
+            }
+        }
+        resolved_cpm_type_ = (gcn_auto && issue_mode_ == 0) ? Case32OclCpmType::Mad24
+                                                            : Case32OclCpmType::Float;
+    } else if (cpm_type_ == Case32OclCpmType::Mad24 && !vendor_is_amd) {
+        std::fprintf(stderr, "[ocl] note: --ocl-cpm-type mad24 is only native on AMD; "
+                             "it may be slower than float or int on this device\n");
+    }
+    cpm_type_used_ = false;
 
     /* One macro block per work-group whenever the device allows it (run_macro_batch_
        then launches with local = kMacroWorkItems); tell the compiler the exact size via
@@ -659,12 +739,9 @@ bool Case33GemmOcl::build_kernel_(const char *kernel_cl_path) {
 
 /* CP_OCL_WMMA_SELFTEST=1: one wave multiplies known 16x16 int8 matrices through the
    kernel's own operand/accumulator layout helpers and compares with a scalar loop; it
-   also checks the milestone reduce-scatter and the hash-tile split of D. On gfx12 both
-   candidate A/B k mappings are tried, so one run tells which one the hardware uses. */
-bool Case33GemmOcl::run_wmma_selftest_(int *pass_mask) {
-    if (pass_mask) {
-        *pass_mask = 0;
-    }
+   also checks the milestone reduce-scatter and the hash-tile split of D for the
+   compiled layout. */
+bool Case33GemmOcl::run_wmma_selftest_() {
     cl_kernel k = ocl_.create_kernel("case33_wmma_selftest");
     if (!k) {
         std::fprintf(stderr, "[ocl] WMMA self-test: kernel create failed\n");
@@ -718,8 +795,8 @@ bool Case33GemmOcl::run_wmma_selftest_(int *pass_mask) {
     bool io_ok = a_buf && b_buf && c_buf && d_buf && w_buf &&
                  ocl_.write_buffer(a_buf, a, sizeof(a)) && ocl_.write_buffer(b_buf, b, sizeof(b)) &&
                  ocl_.write_buffer(c_buf, c, sizeof(c));
-    const int variants = wmma_arch_ == 12 ? 2 : 1;
-    for (int v = 0; io_ok && v < variants; ++v) {
+    const int v = wmma_arch_ == 12 ? wmma_g12_ksplit_ : 0;
+    if (io_ok) {
         cl_int err = CL_SUCCESS;
         err |= clSetKernelArg(k, 0, sizeof(cl_mem), &a_buf);
         err |= clSetKernelArg(k, 1, sizeof(cl_mem), &b_buf);
@@ -732,48 +809,42 @@ bool Case33GemmOcl::run_wmma_selftest_(int *pass_mask) {
             err = clEnqueueNDRangeKernel(ocl_.queue, k, 1, nullptr, &gsz, &gsz, 0, nullptr,
                                          nullptr);
         }
-        int32_t d[256];
-        uint32_t w[34];
+        int32_t d[256] = {};
+        uint32_t w[34] = {};
         if (err != CL_SUCCESS || clFinish(ocl_.queue) != CL_SUCCESS ||
             !ocl_.read_buffer(d_buf, d, sizeof(d)) || !ocl_.read_buffer(w_buf, w, sizeof(w))) {
             std::fprintf(stderr, "[ocl] WMMA self-test: launch failed (%s)\n",
                          OpenClContext::error_string(err).c_str());
             io_ok = false;
-            break;
-        }
-        int bad_d = 0;
-        int first_bad = -1;
-        for (int i = 0; i < 256; ++i) {
-            if (d[i] != d_ref[i]) {
-                if (first_bad < 0) {
-                    first_bad = i;
+        } else {
+            int bad_d = 0;
+            int first_bad = -1;
+            for (int i = 0; i < 256; ++i) {
+                if (d[i] != d_ref[i]) {
+                    if (first_bad < 0) {
+                        first_bad = i;
+                    }
+                    ++bad_d;
                 }
-                ++bad_d;
             }
-        }
-        int bad_rs = 0;
-        for (int t = 0; t < 32; ++t) {
-            bad_rs += w[t] != rs_ref[t];
-        }
-        const bool tiles_ok = w[32] == top_ref && w[33] == bot_ref;
-        const bool pass = bad_d == 0 && bad_rs == 0 && tiles_ok;
-        const char *name = wmma_arch_ == 12 ? (v ? "ksplit=1 (k 8h..8h+7)"
-                                                  : "ksplit=0 (k 4h.., 8+4h..)")
-                                            : "(k 0..15 per lane, halves duplicated)";
-        std::printf("[ocl] WMMA self-test gfx%d %s: %s (D %d/256 wrong, reduce-scatter %d/32 "
-                    "wrong, hash-tile split %s)\n",
-                    wmma_arch_, name, pass ? "PASS" : "FAIL", bad_d, bad_rs,
-                    tiles_ok ? "ok" : "WRONG");
-        if (first_bad >= 0) {
-            std::printf("[ocl]   first wrong D[%d][%d] = %d, expected %d\n", first_bad / 16,
-                        first_bad % 16, d[first_bad], d_ref[first_bad]);
-        }
-        const int compiled = wmma_arch_ == 12 ? wmma_g12_ksplit_ : 0;
-        if (v == compiled) {
-            pass_compiled = pass;
-        }
-        if (pass && pass_mask) {
-            *pass_mask |= 1 << v;
+            int bad_rs = 0;
+            for (int t = 0; t < 32; ++t) {
+                bad_rs += w[t] != rs_ref[t];
+            }
+            const bool tiles_ok = w[32] == top_ref && w[33] == bot_ref;
+            const bool pass = bad_d == 0 && bad_rs == 0 && tiles_ok;
+            const char *name = wmma_arch_ == 12 ? (v ? "ksplit=1 (k 8h..8h+7)"
+                                                      : "ksplit=0 (k 4h.., 8+4h..)")
+                                                : "(k 0..15 per lane, halves duplicated)";
+            std::printf("[ocl] WMMA self-test gfx%d %s: %s (D %d/256 wrong, reduce-scatter %d/32 "
+                        "wrong, hash-tile split %s)\n",
+                        wmma_arch_, name, pass ? "PASS" : "FAIL", bad_d, bad_rs,
+                        tiles_ok ? "ok" : "WRONG");
+            if (first_bad >= 0) {
+                std::printf("[ocl]   first wrong D[%d][%d] = %d, expected %d\n", first_bad / 16,
+                            first_bad % 16, d[first_bad], d_ref[first_bad]);
+            }
+            pass_compiled = io_ok && pass;
         }
     }
     std::printf("[ocl] WMMA self-test: %s\n", io_ok && pass_compiled ? "PASS" : "FAIL");
@@ -855,15 +926,6 @@ bool Case33GemmOcl::configure_dpas_(const char *label) {
     }
     if (sg != 8 && sg != 16) {
         return refuse("cannot determine the DPAS sub-group size; set CP_OCL_DPAS_SG=8 or 16");
-    }
-    if (!dpas_emulate_ && !info.sub_group_sizes.empty()) {
-        bool listed = false;
-        for (size_t s : info.sub_group_sizes) {
-            listed = listed || s == static_cast<size_t>(sg);
-        }
-        if (!listed) {
-            return refuse("sub-group size " + std::to_string(sg) + " not supported by the device");
-        }
     }
     dpas_sg_ = sg;
     dpas_ak_ = env_int("CP_OCL_DPAS_AK", 0) ? 1 : 0;
@@ -985,7 +1047,9 @@ bool Case33GemmOcl::run_dpas_selftest_() {
                  ocl_.write_buffer(b_buf, b_dw, sizeof(b_dw)) &&
                  ocl_.write_buffer(c_buf, c, sizeof(c));
     const int variants = sg == 16 ? 2 : 1;
-    for (int v = 0; io_ok && v < variants; ++v) {
+    const int selected = sg == 16 ? dpas_ak_ : 0;
+    for (int trial = 0; io_ok && !pass_compiled && trial < variants; ++trial) {
+        const int v = trial == 0 ? selected : 1 - selected;
         cl_int err = CL_SUCCESS;
         err |= clSetKernelArg(k, 0, sizeof(cl_mem), &a_buf);
         err |= clSetKernelArg(k, 1, sizeof(cl_mem), &b_buf);
@@ -1087,6 +1151,7 @@ bool Case33GemmOcl::init_context(const char *kernel_cl_path, int device_index,
     if (!ocl_.init(device_index, platform_filter)) {
         return false;
     }
+    const64_ = const64_req_ && gpu_prep;   /* the constant mode has no host prep path */
     if (!build_kernel_(kernel_cl_path)) {
         return false;
     }
@@ -1098,6 +1163,7 @@ bool Case33GemmOcl::init_context(const char *kernel_cl_path, int device_index,
             std::fprintf(stderr, "[ocl] prep kernel init failed\n");
             return false;
         }
+        prep_.set_const_signal(const64_ ? 64 : 0);
     } else {
         std::printf("[ocl] skipping GPU prep kernels (--cpu-gen)\n");
     }
@@ -1175,11 +1241,14 @@ bool Case33GemmOcl::prepare_job(int M, int N, int K, const int8_t *b_colmajor) {
         return false;
     }
 
-    const char *dot_kind = dot_kind_short(adopted_backend_, issue_mode_, use_cpm_int_);
+    const char *dot_kind =
+            using_gcn_ ? "scalar mad24"
+                       : dot_kind_short(adopted_backend_, issue_mode_,
+                                        resolved_cpm_type_ == Case32OclCpmType::Int);
     std::snprintf(backend_, sizeof(backend_),
-                  "OpenCL %dx%d macro batch=%d fused GEMM+XOR+jackpot, hash tile %dx%d KR=%d %s s8s8",
+                  "OpenCL %dx%d macro batch=%d fused GEMM+XOR+jackpot, hash tile %dx%d KR=%d %s %s",
                   case32::kMacroM, case32::kMacroN, macro_batch_, case32::kMR, case32::kNR,
-                  case32::kKR, dot_kind);
+                  case32::kKR, dot_kind, const64_ ? "u8u8 const64" : "s8s8");
     available_ = true;
     return true;
 }
@@ -1223,13 +1292,34 @@ bool Case33GemmOcl::prepare_job_gpu(int M, int N, int K, const uint8_t b_noise_s
         return false;
     }
 
-    const char *dot_kind = dot_kind_short(adopted_backend_, issue_mode_, use_cpm_int_);
+    const char *dot_kind =
+            using_gcn_ ? "scalar mad24"
+                       : dot_kind_short(adopted_backend_, issue_mode_,
+                                        resolved_cpm_type_ == Case32OclCpmType::Int);
     std::snprintf(backend_, sizeof(backend_),
-                  "OpenCL %dx%d macro batch=%d fused GEMM+XOR+jackpot, register tile %dx%d, hash tile %dx%d KR=%d %s s8s8 GPU-prep",
+                  "OpenCL %dx%d macro batch=%d fused GEMM+XOR+jackpot, register tile %dx%d, hash tile %dx%d KR=%d %s %s GPU-prep",
                   case32::kMacroM, case32::kMacroN, macro_batch_, case32::kMR, case32::kNR,
-                  case32::hash_tile_mr(), case32::hash_tile_nr(), case32::kKR, dot_kind);
+                  case32::hash_tile_mr(), case32::hash_tile_nr(), case32::kKR, dot_kind,
+                  const64_ ? "u8u8 const64" : "s8s8");
     available_ = true;
     return true;
+}
+
+bool Case33GemmOcl::prepare_job_gpu_const64(int M, int N, int K, const uint8_t job_key[32],
+                                            int salted, uint8_t b_noise_seed[32], uint8_t bt_root[32],
+                                            std::vector<uint8_t> *bt_subroots) {
+    available_ = false;
+    if (!const64_ || !context_ready_ || !kernel_ || !prep_.ready() || !job_key || !b_noise_seed ||
+        !bt_root) {
+        return false;
+    }
+    if (!prep_.ensure_buffers(M, N, K) ||
+        !prep_.const_matrix_keyed_hash(N, K, job_key, bt_root, bt_subroots)) {
+        std::fprintf(stderr, "[ocl] constant-64 B commitment failed\n");
+        return false;
+    }
+    pearl_b_noise_seed_from_root(job_key, bt_root, N, salted, b_noise_seed);
+    return prepare_job_gpu(M, N, K, b_noise_seed);
 }
 
 bool Case33GemmOcl::prepare_attempt_gpu(const uint8_t *ab_seed, int ab_seed_len,
@@ -1256,8 +1346,9 @@ bool Case33GemmOcl::read_A_witness(const uint32_t *block_idx, int num_blocks,
     if (M_ <= 0 || K_ <= 0) {
         return false;
     }
-    return prep_.read_A_witness(static_cast<size_t>(M_) * static_cast<size_t>(K_), block_idx,
-                                num_blocks, block_bytes, blocks_out, subroots_out, root_out);
+    /* constant-64: the committed A has the dummy row after the M_ GEMM rows */
+    return prep_.read_A_witness(static_cast<size_t>(M_ + (const64_ ? 1 : 0)) * static_cast<size_t>(K_),
+                                block_idx, num_blocks, block_bytes, blocks_out, subroots_out, root_out);
 }
 
 bool Case33GemmOcl::prepare_attempt_a(const int8_t *a_rowmajor) {
@@ -1270,19 +1361,20 @@ bool Case33GemmOcl::prepare_attempt_a(const int8_t *a_rowmajor) {
 
 bool Case33GemmOcl::ensure_jackpot_bufs_() {
     if (!a_key_buf_) {
-        a_key_buf_ = ocl_.alloc_buffer(8 * sizeof(uint32_t), CL_MEM_READ_ONLY);
+        // Host-written every attempt: READ_WRITE, not READ_ONLY (see OpenClContext::write_buffer).
+        a_key_buf_ = ocl_.alloc_buffer(8 * sizeof(uint32_t), CL_MEM_READ_WRITE);
     }
     if (!bound_buf_) {
-        bound_buf_ = ocl_.alloc_buffer(8 * sizeof(uint32_t), CL_MEM_READ_ONLY);
+        bound_buf_ = ocl_.alloc_buffer(8 * sizeof(uint32_t), CL_MEM_READ_WRITE);
     }
     if (!found_buf_) {
         found_buf_ = ocl_.alloc_buffer(sizeof(int), CL_MEM_READ_WRITE);
     }
     if (!out_rows_buf_) {
-        out_rows_buf_ = ocl_.alloc_buffer(sizeof(int), CL_MEM_WRITE_ONLY);
+        out_rows_buf_ = ocl_.alloc_buffer(sizeof(int), CL_MEM_READ_WRITE);
     }
     if (!out_cols_buf_) {
-        out_cols_buf_ = ocl_.alloc_buffer(sizeof(int), CL_MEM_WRITE_ONLY);
+        out_cols_buf_ = ocl_.alloc_buffer(sizeof(int), CL_MEM_READ_WRITE);
     }
     return a_key_buf_ && bound_buf_ && found_buf_ && out_rows_buf_ && out_cols_buf_;
 }

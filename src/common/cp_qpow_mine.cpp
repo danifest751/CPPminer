@@ -1,3 +1,4 @@
+#include "cp_api.h"
 #include "cp_qpow_mine.h"
 #include "cp_config.h"
 #include "cp_fee.h"
@@ -33,11 +34,12 @@
 #if defined(CP_ENABLE_OPENCL) && CP_ENABLE_OPENCL
 #include "cp_qpow_opencl_worker.h"
 #endif
+#if defined(CP_ENABLE_CUDA) && CP_ENABLE_CUDA
+#include "cp_qpow_cuda_worker.h"
+#endif
 #if defined(CP_ENABLE_CPU) && CP_ENABLE_CPU
 #include "cp_cpu_affinity.h"
 #endif
-/* Fee reconnect quantum: ~40s at 0.25 MH/s per thread. */
-static const uint64_t k_qpow_fee_hashes_per_unit = 10000000ull;
 static const uint64_t k_search_chunk = 8192ull;
 static const uint64_t k_gpu_search_chunk_default = 1000000ull;
 
@@ -86,7 +88,9 @@ static void qpow_log_simd_map(const std::vector<int>& cpu_of, int n_avx2)
 extern "C" int cp_qpow_set_simd_isa(CpSimdIsa isa)
 {
     g_qpow_simd = isa;
-    if((isa == CP_SIMD_AVX2 || isa == CP_SIMD_AVXVNNI) && !qpow::cpu_has_avx2()){
+    if((isa == CP_SIMD_AVX2 || isa == CP_SIMD_AVXVNNI || isa == CP_SIMD_AVXVNNIINT8 ||
+        isa == CP_SIMD_AVX512VNNI || isa == CP_SIMD_AVX512BW) &&
+       !qpow::cpu_has_avx2()){
         fprintf(stderr, "[qpow] --simd avx2 requested but this CPU has no AVX2\n");
         return -1;
     }
@@ -100,6 +104,9 @@ static int qpow_avx2_thread_count(int nthreads)
     switch(g_qpow_simd){
     case CP_SIMD_AVX2:
     case CP_SIMD_AVXVNNI:
+    case CP_SIMD_AVXVNNIINT8:
+    case CP_SIMD_AVX512VNNI: /* no AVX-512 Poseidon2 kernel yet; all threads AVX2 */
+    case CP_SIMD_AVX512BW:
         return nthreads;
     case CP_SIMD_AUTO:   /* best available: hybrid today; an AVX-512 kernel may
                           * change what auto picks, hybrid stays as defined. */
@@ -136,6 +143,10 @@ static uint64_t qpow_gpu_search_chunk(void)
         uint32_t b = cp_qpow_opencl_worker_batch_size();
         return b ? (uint64_t)b : k_gpu_search_chunk_default;
     }
+#endif
+#if defined(CP_ENABLE_CUDA) && CP_ENABLE_CUDA
+    if(cp_worker_backend_id() == CP_BACKEND_CUDA)
+        return cp_qpow_cuda_worker_batch_size();
 #endif
     return k_gpu_search_chunk_default;
 }
@@ -190,8 +201,19 @@ static void qpow_target_from_difficulty(uint64_t difficulty, uint8_t target_be[6
     }
 }
 
-static void build_start_nonce(const CpQpowJob* job, const char* worker_name,
-                              uint8_t start[CP_QPOW_NONCE_BYTES])
+/* Fee ledger unit for Quantus: whole microseconds of active hashing since *since;
+ * advances *since by the charged amount so sub-microsecond remainders carry over. */
+static uint64_t qpow_take_hash_us(std::chrono::steady_clock::time_point* since)
+{
+    const auto now = std::chrono::steady_clock::now();
+    const auto us = std::chrono::duration_cast<std::chrono::microseconds>(now - *since);
+    *since += us;
+    return us.count() > 0 ? (uint64_t)us.count() : 0;
+}
+
+/* 0, or -1 when the entropy source fails (every worker would start at the same nonce). */
+static int build_start_nonce(const CpQpowJob* job, const char* worker_name,
+                             uint8_t start[CP_QPOW_NONCE_BYTES])
 {
     memset(start, 0, CP_QPOW_NONCE_BYTES);
     int en = job->extranonce_len;
@@ -200,7 +222,7 @@ static void build_start_nonce(const CpQpowJob* job, const char* worker_name,
     if(en > CP_QPOW_NONCE_BYTES) en = CP_QPOW_NONCE_BYTES;
     if(en > 0) memcpy(start, job->extranonce, (size_t)en);
     /* Mock: keep nonce deterministic (zeros + thread stamp only). */
-    if(g_mock) return;
+    if(g_mock) return 0;
     /* Leave room after extranonce for a thread stamp; a 32-byte extranonce
      * moves that stamp into the low half of the nonce. */
     int salt_off = en + 4;
@@ -213,7 +235,10 @@ static void build_start_nonce(const CpQpowJob* job, const char* worker_name,
         memcpy(salt, worker_name, n);
     }
     uint64_t rnd = 0;
-    (void)cp_random_u64(&rnd);
+    if(cp_random_u64(&rnd) != 0){
+        fprintf(stderr, "[qpow] nonce entropy source failed\n");
+        return -1;
+    }
     memcpy(salt + 16, &rnd, sizeof(rnd));
     int free_len = CP_QPOW_NONCE_BYTES - salt_off;
     if(free_len > 24){
@@ -222,12 +247,23 @@ static void build_start_nonce(const CpQpowJob* job, const char* worker_name,
         if(copy > (int)sizeof(salt)) copy = (int)sizeof(salt);
         if(copy > 0) memcpy(start + salt_off, salt, (size_t)copy);
     }
+    return 0;
 }
 
 static int submit_qpow_share(const CpQpowJob* job, int sock, int* msg_id,
                              const uint8_t nonce[CP_QPOW_NONCE_BYTES], int tid);
 
-/* Handle a found nonce. Returns 1 if mining should stop (mock done). */
+/* The CPU search finds shares through the nonce line's fast path; confirm the nonce that will
+ * be submitted with the reference hash, as the OpenCL worker does for its candidates. */
+static bool qpow_reference_hash_ok(const CpQpowJob* job, const uint8_t nonce[CP_QPOW_NONCE_BYTES])
+{
+    uint64_t mid[qpow::WIDTH];
+    uint8_t hash[64];
+    qpow::mining_midstate(job->mining_hash, nonce, mid);
+    return qpow::hash_if_valid(mid, nonce + 32, job->target, hash);
+}
+
+/* Handle a found nonce. Returns 1 if mining should stop (mock done, or the job was replaced). */
 static int on_qpow_share_found(const CpQpowJob* job, int sock, int* msg_id,
                                const uint8_t nonce[CP_QPOW_NONCE_BYTES], int tid)
 {
@@ -256,6 +292,14 @@ static int on_qpow_share_found(const CpQpowJob* job, int sock, int* msg_id,
                                       std::memory_order_relaxed);
             fprintf(stderr, "[mock] FAIL: hash does not meet target\n");
         }
+        return 1;
+    }
+    /* A new job (or a lost connection) arrived while this share was being mined: the pool has
+     * moved on, so the share would only come back stale. Drop it and stop mining the job. */
+    if(cp_job_should_cancel() || cp_pool_conn_lost()){
+        printf("[qpow] share for job %s dropped: %s\n", job->job_id,
+               cp_pool_conn_lost() ? "pool connection lost" : "job replaced");
+        fflush(stdout);
         return 1;
     }
     submit_qpow_share(job, sock, msg_id, nonce, tid);
@@ -334,7 +378,7 @@ static int submit_qpow_share(const CpQpowJob* job, int sock, int* msg_id,
         fflush(stdout);
         return 0;
     }
-    cp_pool_log_share_submit_outcome();
+    cp_pool_log_share_submit_outcome(sid);
     return 1;
 }
 #if defined(CP_ENABLE_WGPU) && CP_ENABLE_WGPU
@@ -343,11 +387,11 @@ static int mine_job_wgpu(const CpQpowJob* job, int sock, int* msg_id,
 {
     if(!cp_wgpu_worker_is_ready()){
         fprintf(stderr, "[qpow] wgpu worker not ready\n");
-        return CP_JOB_CANCELLED;
+        return CP_JOB_ERROR;
     }
     const uint64_t diff = difficulty_u64(job->difficulty);
     uint8_t cur[CP_QPOW_NONCE_BYTES];
-    build_start_nonce(job, worker_name, cur);
+    if(build_start_nonce(job, worker_name, cur) != 0) return CP_JOB_ERROR;
     /* Single GPU stream: stamp tid=0 for nonce salt consistency with CPU path. */
     stamp_thread_id(cur, job->extranonce_len, 0);
     const uint64_t search_chunk = qpow_gpu_search_chunk();
@@ -369,16 +413,16 @@ static int mine_job_wgpu(const CpQpowJob* job, int sock, int* msg_id,
         uint8_t out_nonce[CP_QPOW_NONCE_BYTES];
         uint8_t out_hash[CP_QPOW_TARGET_BYTES];
         uint64_t hashes = 0;
+        auto t_search = std::chrono::steady_clock::now();
         const int st = cp_wgpu_worker_search(
             job->mining_hash, diff, job->target, cur, search_chunk,
             out_nonce, out_hash, &hashes);
         total_hashes += hashes;
-        cp_fee_note_tiles(hashes);
+        cp_api_add_work((double)hashes);
+        cp_fee_note_tiles(qpow_take_hash_us(&t_search));
         cp_fee_prepare_matrix();
-        if(cp_fee_needs_switch()){
-            stop_rc = CP_JOB_FEE_SWITCH;
-            break;
-        }
+        /* Switch only after this batch's share (if any) is submitted under the current wallet. */
+        const int fee_switch = cp_fee_needs_switch();
         if(st == CP_WGPU_OK_FOUND){
             if(on_qpow_share_found(job, sock, msg_id, out_nonce, 0)){
                 stop_rc = CP_JOB_NONE;
@@ -390,14 +434,18 @@ static int mine_job_wgpu(const CpQpowJob* job, int sock, int* msg_id,
             add_be_u64(cur, hashes > 0 ? hashes : search_chunk);
         } else if(st == CP_WGPU_DEVICE_LOST){
             fprintf(stderr, "[qpow] wgpu device lost\n");
-            stop_rc = CP_JOB_CANCELLED;
+            stop_rc = CP_JOB_ERROR;
             break;
         } else if(st == CP_WGPU_CANCELLED){
             stop_rc = CP_JOB_CANCELLED;
             break;
         } else {
             fprintf(stderr, "[qpow] wgpu search error (%d)\n", st);
-            stop_rc = CP_JOB_CANCELLED;
+            stop_rc = cp_job_should_cancel() || cp_pool_conn_lost() ? CP_JOB_CANCELLED : CP_JOB_ERROR;
+            break;
+        }
+        if(fee_switch){
+            stop_rc = CP_JOB_FEE_SWITCH;
             break;
         }
         auto now = std::chrono::steady_clock::now();
@@ -417,21 +465,43 @@ static int mine_job_wgpu(const CpQpowJob* job, int sock, int* msg_id,
 }
 #endif
 
-#if defined(CP_ENABLE_OPENCL) && CP_ENABLE_OPENCL
-static int mine_job_opencl(const CpQpowJob* job, int sock, int* msg_id,
-                           const char* worker_name)
+#if (defined(CP_ENABLE_OPENCL) && CP_ENABLE_OPENCL) || (defined(CP_ENABLE_CUDA) && CP_ENABLE_CUDA)
+/* Return codes of QpowGpuOps::search; each backend's own codes are asserted equal below. */
+enum {
+    QPOW_GPU_OK_FOUND = 1,
+    QPOW_GPU_OK_EXHAUSTED = 0,
+    QPOW_GPU_CANCELLED = -1,
+    QPOW_GPU_ERROR = -2,
+};
+
+/* Shares one search() call can report: one round, up to 15 candidates per launch on every device. */
+static const int k_gpu_max_shares = 256;
+
+/* One GPU backend's search entry points. Each search() call hands back one round of the
+ * backend's pipeline with every share in it (*out_hashes counters from start_be); the next
+ * call continues right after them, which keeps the following rounds already queued. */
+struct QpowGpuOps {
+    const char* name;
+    int (*ready)(void);
+    int (*search)(const uint8_t header[32], const uint8_t target_be[64],
+                  const uint8_t start_be[64],
+                  uint8_t out_nonces_be[][64], int max_shares, int* out_nshares,
+                  uint64_t* out_hashes);
+};
+
+static int mine_job_gpu(const QpowGpuOps& ops, const CpQpowJob* job, int sock, int* msg_id,
+                        const char* worker_name)
 {
-    if(!cp_qpow_opencl_worker_is_ready()){
-        fprintf(stderr, "[qpow] opencl worker not ready\n");
-        return CP_JOB_CANCELLED;
+    if(!ops.ready()){
+        fprintf(stderr, "[qpow] %s worker not ready\n", ops.name);
+        return CP_JOB_ERROR;
     }
     uint8_t cur[CP_QPOW_NONCE_BYTES];
-    build_start_nonce(job, worker_name, cur);
+    if(build_start_nonce(job, worker_name, cur) != 0) return CP_JOB_ERROR;
     stamp_thread_id(cur, job->extranonce_len, 0);
-    const uint64_t search_chunk = qpow_gpu_search_chunk();
-    printf("[qpow] mine job=%s diff=%.0f extranonce_len=%d backend=opencl batch=%llu%s\n",
-           job->job_id, job->difficulty, job->extranonce_len,
-           (unsigned long long)search_chunk,
+    printf("[qpow] mine job=%s diff=%.0f extranonce_len=%d backend=%s batch=%llu%s\n",
+           job->job_id, job->difficulty, job->extranonce_len, ops.name,
+           (unsigned long long)qpow_gpu_search_chunk(),
            cp_fee_next_is_dev() ? " [DEV FEE]" : "");
     fflush(stdout);
     cp_job_mine_begin(job->job_key);
@@ -444,34 +514,38 @@ static int mine_job_opencl(const CpQpowJob* job, int sock, int* msg_id,
             stop_rc = CP_JOB_CANCELLED;
             break;
         }
-        uint8_t out_nonce[CP_QPOW_NONCE_BYTES];
-        uint8_t out_hash[CP_QPOW_TARGET_BYTES];
+        uint8_t shares[k_gpu_max_shares][CP_QPOW_NONCE_BYTES];
+        int nshares = 0;
         uint64_t hashes = 0;
-        const int st = cp_qpow_opencl_worker_search(
-            job->mining_hash, job->target, cur, search_chunk,
-            out_nonce, out_hash, &hashes);
+        auto t_search = std::chrono::steady_clock::now();
+        const int st = ops.search(job->mining_hash, job->target, cur,
+                                  shares, k_gpu_max_shares, &nshares, &hashes);
         total_hashes += hashes;
-        cp_fee_note_tiles(hashes);
+        cp_api_add_work((double)hashes);
+        cp_fee_note_tiles(qpow_take_hash_us(&t_search));
         cp_fee_prepare_matrix();
-        if(cp_fee_needs_switch()){
-            stop_rc = CP_JOB_FEE_SWITCH;
-            break;
-        }
-        if(st == CP_QPOW_OCL_OK_FOUND){
-            if(on_qpow_share_found(job, sock, msg_id, out_nonce, 0)){
+        /* Switch only after this batch's shares (if any) are submitted under the current wallet. */
+        const int fee_switch = cp_fee_needs_switch();
+        if(st == QPOW_GPU_OK_FOUND || st == QPOW_GPU_OK_EXHAUSTED){
+            int stop = 0;
+            for(int i = 0; i < nshares && !stop; i++)
+                stop = on_qpow_share_found(job, sock, msg_id, shares[i], 0);
+            if(stop){
                 stop_rc = CP_JOB_NONE;
                 break;
             }
-            memcpy(cur, out_nonce, CP_QPOW_NONCE_BYTES);
-            qpow::inc_be(cur);
-        } else if(st == CP_QPOW_OCL_OK_EXHAUSTED){
-            add_be_u64(cur, hashes > 0 ? hashes : search_chunk);
-        } else if(st == CP_QPOW_OCL_CANCELLED){
+            /* Every share of the searched counters is submitted: continue after them. */
+            add_be_u64(cur, hashes);
+        } else if(st == QPOW_GPU_CANCELLED){
             stop_rc = CP_JOB_CANCELLED;
             break;
         } else {
-            fprintf(stderr, "[qpow] opencl search error (%d)\n", st);
-            stop_rc = CP_JOB_CANCELLED;
+            fprintf(stderr, "[qpow] %s search error (%d)\n", ops.name, st);
+            stop_rc = cp_job_should_cancel() || cp_pool_conn_lost() ? CP_JOB_CANCELLED : CP_JOB_ERROR;
+            break;
+        }
+        if(fee_switch){
+            stop_rc = CP_JOB_FEE_SWITCH;
             break;
         }
         auto now = std::chrono::steady_clock::now();
@@ -479,8 +553,8 @@ static int mine_job_opencl(const CpQpowJob* job, int sock, int* msg_id,
         if(elapsed >= 5.0){
             double total_sec = std::chrono::duration<double>(now - t0).count();
             double hs = total_sec > 0 ? (double)total_hashes / total_sec : 0;
-            printf("[qpow] %.3f MH/s  (%llu hashes in %.1fs, opencl)\n",
-                   hs / 1e6, (unsigned long long)total_hashes, total_sec);
+            printf("[qpow] %.3f MH/s  (%llu hashes in %.1fs, %s)\n",
+                   hs / 1e6, (unsigned long long)total_hashes, total_sec, ops.name);
             fflush(stdout);
             t_log = now;
         }
@@ -488,6 +562,32 @@ static int mine_job_opencl(const CpQpowJob* job, int sock, int* msg_id,
     if(stop_rc == CP_JOB_NONE && !g_mock) stop_rc = CP_JOB_CANCELLED;
     cp_job_mine_end();
     return stop_rc;
+}
+#endif
+
+#if defined(CP_ENABLE_OPENCL) && CP_ENABLE_OPENCL
+static_assert(CP_QPOW_OCL_OK_FOUND == QPOW_GPU_OK_FOUND && CP_QPOW_OCL_OK_EXHAUSTED == QPOW_GPU_OK_EXHAUSTED &&
+              CP_QPOW_OCL_CANCELLED == QPOW_GPU_CANCELLED && CP_QPOW_OCL_ERROR == QPOW_GPU_ERROR,
+              "OpenCL Quantus worker return codes must match QPOW_GPU_*");
+static int mine_job_opencl(const CpQpowJob* job, int sock, int* msg_id,
+                           const char* worker_name)
+{
+    static const QpowGpuOps ops = {
+        "opencl", cp_qpow_opencl_worker_is_ready, cp_qpow_opencl_worker_search};
+    return mine_job_gpu(ops, job, sock, msg_id, worker_name);
+}
+#endif
+
+#if defined(CP_ENABLE_CUDA) && CP_ENABLE_CUDA
+static_assert(CP_QPOW_CUDA_OK_FOUND == QPOW_GPU_OK_FOUND && CP_QPOW_CUDA_OK_EXHAUSTED == QPOW_GPU_OK_EXHAUSTED &&
+              CP_QPOW_CUDA_CANCELLED == QPOW_GPU_CANCELLED && CP_QPOW_CUDA_ERROR == QPOW_GPU_ERROR,
+              "CUDA Quantus worker return codes must match QPOW_GPU_*");
+static int mine_job_cuda(const CpQpowJob* job, int sock, int* msg_id,
+                         const char* worker_name)
+{
+    static const QpowGpuOps ops = {
+        "cuda", cp_qpow_cuda_worker_is_ready, cp_qpow_cuda_worker_search};
+    return mine_job_gpu(ops, job, sock, msg_id, worker_name);
 }
 #endif
 
@@ -506,7 +606,7 @@ static int mine_job_cpu(const CpQpowJob* job, int sock, int* msg_id,
            cp_fee_next_is_dev() ? " [DEV FEE]" : "");
     fflush(stdout);
     uint8_t base[CP_QPOW_NONCE_BYTES];
-    build_start_nonce(job, worker_name, base);
+    if(build_start_nonce(job, worker_name, base) != 0) return CP_JOB_ERROR;
     std::atomic<uint64_t> total_hashes{0};
     std::atomic<int> stop_rc{CP_JOB_NONE};
     std::atomic<int> running{1};
@@ -516,6 +616,8 @@ static int mine_job_cpu(const CpQpowJob* job, int sock, int* msg_id,
     auto t_log = t0;
     std::vector<int> cpu_of((size_t)nthreads, -1);
     cp_job_mine_begin(job->job_key);
+    /* Threads hash concurrently: charge team wall time (guarded by fee_mx), not per-thread sums. */
+    auto t_fee = std::chrono::steady_clock::now();
 #ifdef _OPENMP
 #pragma omp parallel num_threads(nthreads)
 #endif
@@ -551,28 +653,35 @@ static int mine_job_cpu(const CpQpowJob* job, int sock, int* msg_id,
             qpow::SearchResult r = qpow::search_range(
                 job->mining_hash, cur, k_search_chunk, job->target, isa);
             total_hashes.fetch_add(r.hashes, std::memory_order_relaxed);
+            cp_api_add_work((double)r.hashes);
             {
                 std::lock_guard<std::mutex> lk(fee_mx);
-                cp_fee_note_tiles(r.hashes);
+                cp_fee_note_tiles(qpow_take_hash_us(&t_fee));
                 cp_fee_prepare_matrix();
                 if(cp_fee_needs_switch()){
                     stop_rc.store(CP_JOB_FEE_SWITCH, std::memory_order_relaxed);
                     running.store(0, std::memory_order_relaxed);
                 }
             }
-            if(!running.load(std::memory_order_relaxed)) break;
-            if(r.found){
+            /* A share in this chunk is still submitted (current wallet) even if a switch was
+             * just requested; the thread exits at the running check below. */
+            if(r.found && !qpow_reference_hash_ok(job, r.nonce)){
+                fprintf(stderr, "[qpow] cpu share failed the reference hash, dropped (tid=%d)\n", tid);
+                memcpy(cur, r.counter, CP_QPOW_NONCE_BYTES);
+                qpow::inc_be(cur);
+            } else if(r.found){
                 std::lock_guard<std::mutex> lk(submit_mx);
                 if(on_qpow_share_found(job, sock, msg_id, r.nonce, tid)){
                     stop_rc.store(CP_JOB_NONE, std::memory_order_relaxed);
                     running.store(0, std::memory_order_relaxed);
                     break;
                 }
-                memcpy(cur, r.nonce, CP_QPOW_NONCE_BYTES);
+                memcpy(cur, r.counter, CP_QPOW_NONCE_BYTES);
                 qpow::inc_be(cur);
             } else {
                 add_be_u64(cur, k_search_chunk);
             }
+            if(!running.load(std::memory_order_relaxed)) break;
             if(tid == 0){
                 auto now = std::chrono::steady_clock::now();
                 double elapsed =
@@ -599,7 +708,7 @@ int cp_qpow_mine_job(const CpQpowJob* job, int sock, int* msg_id,
                      const char* worker_name)
 {
     if(!job) return CP_JOB_CANCELLED;
-    cp_fee_set_tiles_per_matrix(k_qpow_fee_hashes_per_unit);
+    cp_fee_set_tiles_per_matrix(CP_FEE_QPOW_TURN_US);
     cp_fee_prepare_matrix();
     if(cp_fee_needs_switch()) return CP_JOB_FEE_SWITCH;
 #if defined(CP_ENABLE_WGPU) && CP_ENABLE_WGPU
@@ -609,6 +718,10 @@ int cp_qpow_mine_job(const CpQpowJob* job, int sock, int* msg_id,
 #if defined(CP_ENABLE_OPENCL) && CP_ENABLE_OPENCL
     if(cp_worker_backend_id() == CP_BACKEND_OPENCL)
         return mine_job_opencl(job, sock, msg_id, worker_name);
+#endif
+#if defined(CP_ENABLE_CUDA) && CP_ENABLE_CUDA
+    if(cp_worker_backend_id() == CP_BACKEND_CUDA)
+        return mine_job_cuda(job, sock, msg_id, worker_name);
 #endif
     return mine_job_cpu(job, sock, msg_id, worker_name);
 }
@@ -642,6 +755,10 @@ int cp_qpow_mine_mock(const char* worker_name)
 
     if(rc == CP_JOB_CANCELLED && outcome == CP_SHARE_OUTCOME_NONE){
         fprintf(stderr, "[mock] cancelled before share\n");
+        return 1;
+    }
+    if(rc == CP_JOB_ERROR){
+        fprintf(stderr, "[mock] FAIL: backend or resource failure\n");
         return 1;
     }
     if(outcome == CP_SHARE_OUTCOME_OK){

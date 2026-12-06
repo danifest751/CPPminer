@@ -15,7 +15,9 @@ typedef enum {
     CP_BACKEND_CUDA   = 2,
     CP_BACKEND_OPENCL = 3,
     CP_BACKEND_ONEDNN = 4,
-    CP_BACKEND_WGPU   = 5
+    CP_BACKEND_WGPU   = 5,
+    CP_BACKEND_HEXAGON = 6,
+    CP_BACKEND_INTEL_NPU = 7
 } CpBackendId;
 
 /* Compile-time availability (1 if linked). */
@@ -24,6 +26,8 @@ int cp_worker_has_cuda(void);
 int cp_worker_has_opencl(void);
 int cp_worker_has_onednn(void);
 int cp_worker_has_wgpu(void);
+int cp_worker_has_hexagon(void);
+int cp_worker_has_intel_npu(void);
 
 const char* cp_worker_backend_name(void);
 CpBackendId cp_worker_backend_id(void);
@@ -55,15 +59,31 @@ void cp_worker_set_ocl_issue_mode(int mode);
 void cp_worker_set_ocl_issue_broadcast(int on);
 /* OpenCL-only: dot backend. 0=auto, 1=force-khr, 2=off, 3=sudot, 4=sdot4, 5=asm, 6=khr. */
 void cp_worker_set_ocl_dot_policy(int policy);
-/* OpenCL-only: broadcast cpm type. 0 = float (default), 1 = int32. */
-void cp_worker_set_ocl_cpm_int(int on);
+/* OpenCL-only: scalar MAC nest. 0 = auto (default), 1 = float, 2 = int, 3 = mad24. */
+void cp_worker_set_ocl_cpm_type(int type);
 /* OpenCL-only: stage A/B panels in local memory (0 = off default, 1 = on). */
 void cp_worker_set_ocl_lds(int on);
+/* OpenCL-only: register double-buffered GEMM k-group loop (0 = off default, 1 = on). */
+void cp_worker_set_ocl_double_buff(int on);
+/* OpenCL and oneDNN backends: cl_khr_throttle_hints level of new OpenCL queues. 0 = no hint
+ * (default until set), 1 = high, 2 = med, 3 = low (Intel's runtime then sleeps in waits instead of
+ * spinning). main sets low for oneDNN and no hint for the OpenCL backend unless --ocl-throttle. */
+void cp_ocl_set_queue_throttle(int level);
 /* wgpu-only (pearl): stage A/B panels in workgroup memory (-1 = auto default, 0 = off, 1 = on). */
 void cp_worker_set_wgpu_lds(int mode);
 /* wgpu-only (pearl): register tile 4x4/4x8/8x8/8x16 (default 8x8), macro 64x64/128x128. */
 void cp_worker_set_wgpu_tile(int mr, int nr);
 void cp_worker_set_wgpu_macro(int macro_m, int macro_n);
+/* hexagon-only: DSP launch in 128x128 macro blocks, rows x columns (<= 0 = default 32). */
+void cp_worker_set_hexagon_launch(int row_macros, int col_macros);
+/* intel_npu-only: launch in 128x128 macro blocks, rows x columns (<= 0 = default
+ * CP_INTEL_NPU_ROW_MACROS_DEFAULT x CP_INTEL_NPU_COL_MACROS_DEFAULT); the launch in rows x columns. */
+void cp_worker_set_intel_npu_launch(int row_macros, int col_macros);
+void cp_worker_intel_npu_launch_shape(int* rows, int* cols);
+/* intel_npu-only: --fused-jackpot, the jackpot on the NPU's SHAVEs instead of the host. */
+void cp_worker_set_intel_npu_fused_jackpot(int on);
+/* hexagon-only: --fused-jackpot, the jackpot on the DSP instead of the host. */
+void cp_worker_set_hexagon_fused_jackpot(int on);
 /* OpenCL-only: resolve tile size for device before init or align tests. */
 void cp_worker_configure_ocl_tile(int device_index);
 
@@ -97,6 +117,10 @@ typedef enum {
     CP_SIMD_DOTPROD = 5,
     CP_SIMD_AVXVNNI = 6, /* force AVX-VNNI vpdpbusd path */
     CP_SIMD_HYBRID  = 7, /* quantus: scalar + AVX2 split across SMT siblings; pearl: auto */
+    CP_SIMD_AVX512VNNI = 8, /* force AVX512-VNNI (EVEX vpdpbusd) path */
+    CP_SIMD_AVX512BW   = 9, /* force base AVX-512 (F+BW, zmm vpmaddubsw) path */
+    CP_SIMD_I8MM       = 10, /* force AArch64 I8MM (smmla) path */
+    CP_SIMD_AVXVNNIINT8 = 11, /* force AVX-VNNI-INT8 vpdpbssd path (signed A, no u8s8 offset) */
 } CpSimdIsa;
 
 /* Returns 0, or -1 when an explicit ISA is unavailable. */
@@ -109,12 +133,21 @@ int cp_worker_prefers_host_matrices(void);
  * fallback), so the host slot must be reclaimed before each attempt rather than on a share. */
 int cp_worker_writes_host_signal_a(void);
 
+/* Host signal A (h_Ap_global, zero-filled). A backend whose device reads it in place
+ * (Hexagon: shared rpcmem) allocates it; every other backend gets calloc/free. Anything
+ * that frees an A buffer (mine loop, share queue) must use cp_worker_free_host_signal_a. */
+int8_t* cp_worker_alloc_host_signal_a(size_t bytes);
+void cp_worker_free_host_signal_a(int8_t* p);
+
 /* Worker generates noisy matrices internally (CPU zero-B). */
 int cp_worker_worker_handles_matrix_prep(void);
 void cp_worker_begin_job(const uint8_t job_key[32], int m, int n, uint32_t cert_version);
 
 /* Default tile layout for proof build (matches CP_TILE_LAYOUT_* in cp_proof.h). */
 int cp_worker_default_tile_layout(void);
+/* CP_TILE_LAYOUT_* for a contiguous mr x w hash tile, or -1 when the proof path has no layout for it
+   (supported: 4x8, 4x64, 8x8, 8x16, 16x16; see pearl_active_mining_config in cp_noise.c). */
+int cp_contiguous_tile_layout_for_shape(int mr, int w);
 /* Layout proofs are built with: default, or CUTLASS when --cutlass-fused. */
 int cp_worker_proof_tile_layout(void);
 
@@ -142,6 +175,9 @@ int cp_worker_fetch_share_signals(int8_t* h_A_sig, int8_t* h_Bt_sig);
 /* Non-zero when shares are proven from device Merkle sub-roots (cp_worker_fetch_share_witness)
  * instead of host signal matrices; the miner then allocates no host A/B buffers. */
 int cp_worker_supports_share_witness(void);
+/* Rows of the committed (proven) A for a scan of m rows: m + 1 when the backend appends a dummy row
+ * that the GEMM never reads (gemmstone constant-64 mode), else m. */
+int cp_worker_proof_rows(int m);
 /* Non-zero when the miner must keep a host signal B^T (h_BpT_global). Zero when B^T is always
  * all-zero and proofs pass bt=NULL to cp_proof_build, or when shares use device witnesses. */
 int cp_worker_needs_host_bt(void);

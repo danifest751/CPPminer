@@ -1,4 +1,4 @@
-//! Build plain_proof base64 for CPminer (stock pearl-blake3 + zk-pow-compatible bincode).
+//! Build plain_proof base64 for CPPminer (stock pearl-blake3 + zk-pow-compatible bincode).
 
 mod mining_config;
 mod verify;
@@ -30,6 +30,17 @@ const CUTLASS_COLS: [usize; 8] = [0, 1, 2, 3, 32, 33, 34, 35];
 
 const CONTIGUOUS_16X16_ROWS: [usize; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
 
+/// Hexagon HVX: half of the 4x128 register tile (h*w = 256, the zk-pow maximum).
+const CONTIGUOUS_64_COLS: [usize; 64] = {
+    let mut cols = [0usize; 64];
+    let mut i = 0;
+    while i < 64 {
+        cols[i] = i;
+        i += 1;
+    }
+    cols
+};
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TileLayout {
     Scattered = 0,
@@ -38,6 +49,7 @@ enum TileLayout {
     Contiguous8x8 = 3,
     Contiguous4x8 = 4,
     Contiguous16x16 = 5,
+    Contiguous4x64 = 6,
 }
 
 impl TileLayout {
@@ -49,7 +61,8 @@ impl TileLayout {
             3 => Ok(Self::Contiguous8x8),
             4 => Ok(Self::Contiguous4x8),
             5 => Ok(Self::Contiguous16x16),
-            _ => Err(format!("invalid tile_layout {v} (expected 0, 1, 2, 3, 4, or 5)")),
+            6 => Ok(Self::Contiguous4x64),
+            _ => Err(format!("invalid tile_layout {v} (expected 0..=6)")),
         }
     }
 }
@@ -96,6 +109,7 @@ fn row_patterns(layout: TileLayout) -> (&'static [usize], &'static [usize]) {
             &CONTIGUOUS_16X16_ROWS,
             &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
         ),
+        TileLayout::Contiguous4x64 => (&[0, 1, 2, 3], &CONTIGUOUS_64_COLS),
         TileLayout::Cutlass => (&CUTLASS_ROWS, &CUTLASS_COLS),
     }
 }
@@ -297,7 +311,7 @@ fn write_err(out: Option<&mut [u8]>, msg: &str) {
 /// Build plain_proof base64. Returns 0 on success, -1 on error.
 ///
 /// `tile_layout`: 0 = BzMiner scattered 8x16, 1 = contiguous 8x16, 2 = CUTLASS Case 9 MMA 8x8,
-/// 3 = contiguous 8x8, 4 = contiguous 4x8.
+/// 3 = contiguous 8x8, 4 = contiguous 4x8, 5 = contiguous 16x16, 6 = contiguous 4x64.
 /// `mining_config` must be the 52-byte config used for GPU job_key (must match tile_layout).
 /// `bt` may be null: B^T is then all zeros (zero-B mining), proven without a host copy.
 #[no_mangle]
@@ -637,10 +651,110 @@ pub unsafe extern "C" fn cp_proof_verify(
     }
 }
 
+/// gzip a base64 plain_proof for the Kryptex stratum v2 ("type":"v2") submit path:
+/// base64-decode `in_b64`, gzip the raw bincode bytes (standard gzip stream, zlib wbits 31),
+/// base64-encode the gzip stream into `out_b64`. Returns 0 on success, -1 on error.
+fn gzip_b64(in_b64: &str, level: u32) -> Result<String, String> {
+    use std::io::Write;
+    let raw = STANDARD
+        .decode(in_b64.trim())
+        .map_err(|e| format!("base64 decode: {e}"))?;
+    let mut enc = flate2::write::GzEncoder::new(
+        Vec::with_capacity(raw.len() / 2 + 64),
+        flate2::Compression::new(level),
+    );
+    enc.write_all(&raw).map_err(|e| format!("gzip: {e}"))?;
+    let gz = enc.finish().map_err(|e| format!("gzip finish: {e}"))?;
+    Ok(STANDARD.encode(gz))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn cp_proof_gzip_b64(
+    in_b64: *const u8,
+    out_b64: *mut u8,
+    out_cap: usize,
+    err: *mut u8,
+    err_cap: usize,
+) -> i32 {
+    let err_slice = if err.is_null() || err_cap == 0 {
+        None
+    } else {
+        Some(std::slice::from_raw_parts_mut(err, err_cap))
+    };
+    let fail = |msg: String| {
+        write_err(err_slice, &msg);
+        -1
+    };
+    if in_b64.is_null() || out_b64.is_null() || out_cap == 0 {
+        return fail("null pointer".into());
+    }
+    let input = match std::ffi::CStr::from_ptr(in_b64 as *const std::os::raw::c_char).to_str() {
+        Ok(s) => s,
+        Err(e) => return fail(format!("in_b64 is not UTF-8: {e}")),
+    };
+    let gz_b64 = match gzip_b64(input, flate2::Compression::default().level()) {
+        Ok(s) => s,
+        Err(e) => return fail(e),
+    };
+    if gz_b64.len() >= out_cap {
+        return fail(format!(
+            "out_b64 too small: need {} bytes, cap {}",
+            gz_b64.len() + 1,
+            out_cap
+        ));
+    }
+    let out = std::slice::from_raw_parts_mut(out_b64, out_cap);
+    out[..gz_b64.len()].copy_from_slice(gz_b64.as_bytes());
+    out[gz_b64.len()] = 0;
+    0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use pearl_blake3::{pad_to_chunk_boundary, MerkleTree};
+
+    #[test]
+    fn gzip_b64_round_trip_is_a_gzip_stream() {
+        use std::io::Read;
+        // Repetitive payload like a sparse A row + zero B^T strip.
+        let mut raw = vec![0u8; 8192];
+        raw[17] = 5;
+        raw[4000] = 0xF3;
+        let in_b64 = STANDARD.encode(&raw);
+        let gz_b64 = gzip_b64(&in_b64, 6).unwrap();
+        let gz = STANDARD.decode(&gz_b64).unwrap();
+        assert_eq!(&gz[..2], &[0x1f, 0x8b], "gzip magic");
+        assert_eq!(gz[2], 8, "deflate method");
+        assert!(gz.len() < raw.len() / 20, "gzip did not compress: {} -> {}", raw.len(), gz.len());
+        let mut back = Vec::new();
+        flate2::read::GzDecoder::new(&gz[..]).read_to_end(&mut back).unwrap();
+        assert_eq!(back, raw);
+
+        // C entry point: NUL-terminated in, bounded out, error on short buffer.
+        let cin = std::ffi::CString::new(in_b64.clone()).unwrap();
+        let mut out = vec![0u8; gz_b64.len() + 1];
+        let mut err = vec![0u8; 128];
+        let rc = unsafe {
+            cp_proof_gzip_b64(cin.as_ptr() as *const u8, out.as_mut_ptr(), out.len(),
+                              err.as_mut_ptr(), err.len())
+        };
+        assert_eq!(rc, 0);
+        assert_eq!(&out[..gz_b64.len()], gz_b64.as_bytes());
+        assert_eq!(out[gz_b64.len()], 0);
+        let rc = unsafe {
+            cp_proof_gzip_b64(cin.as_ptr() as *const u8, out.as_mut_ptr(), 8,
+                              err.as_mut_ptr(), err.len())
+        };
+        assert_eq!(rc, -1);
+        assert!(err.starts_with(b"out_b64 too small"));
+        let rc = unsafe {
+            cp_proof_gzip_b64(b"not*base64\0".as_ptr(), out.as_mut_ptr(), out.len(),
+                              err.as_mut_ptr(), err.len())
+        };
+        assert_eq!(rc, -1);
+        assert!(err.starts_with(b"base64 decode"));
+    }
 
     /// Stock pearl-blake3 full-tree proof: the reference every in-place / witness proof must match.
     fn reference_matrix_proof(
@@ -863,6 +977,50 @@ mod tests {
         let mut pool_target = [0u8; 32];
         (primitive_types::U256::MAX / factor).to_big_endian(&mut pool_target);
         verify_plain_proof_with_pool_target(&block_header, &pp, &pool_target, 2).expect("verify");
+    }
+
+    #[test]
+    fn contiguous_4x64_build_then_verify() {
+        use zk_pow::api::proof::IncompleteBlockHeader;
+        use zk_pow::ffi::plain_proof::PlainProof as ZkPlainProof;
+
+        // Second 4x64 half of a Hexagon register tile: t_cols = 64 (t_cols + 63 < n).
+        let (m, n, k, rank) = (8, 128, 4096, 128);
+        let (t_rows, t_cols) = (4, 64);
+        let a = test_matrix(m, k, 7);
+        let bt = test_matrix(n, k, 13);
+        let header = [0u8; 76];
+        let config = layout_config(TileLayout::Contiguous4x64, k);
+        let b64 = build_plain_proof_b64(
+            &header,
+            &config,
+            &a,
+            Some(&bt),
+            m,
+            n,
+            k,
+            rank,
+            t_rows,
+            t_cols,
+            TileLayout::Contiguous4x64,
+        )
+        .expect("4x64 build");
+
+        let raw = STANDARD.decode(&b64).unwrap();
+        let pp: PlainProof = bincode::deserialize(&raw).unwrap();
+        assert_eq!(pp.a.row_indices, vec![4, 5, 6, 7]);
+        assert_eq!(pp.bt.row_indices, (64..128).collect::<Vec<usize>>());
+
+        // zk-pow accepts h*w = 256 (its maximum); near-max target as above, factor 4*64*32*128.
+        let block_header = IncompleteBlockHeader::from_bytes(&header).unwrap();
+        let zk: ZkPlainProof = ZkPlainProof::deserialize_compat(&raw).unwrap();
+        let factor = primitive_types::U256::from(4u64 * 64 * (4096 / 128) * 128);
+        let mut pool_target = [0u8; 32];
+        (primitive_types::U256::MAX / factor).to_big_endian(&mut pool_target);
+        verify_plain_proof_with_pool_target(&block_header, &zk, &pool_target, 3).expect("verify");
+
+        // Zero B^T (the miner's zero-B path) proves the same as an explicit zero matrix.
+        assert_null_bt_matches(m, n, t_rows, t_cols, TileLayout::Contiguous4x64, &header);
     }
 
     fn test_matrix(rows: usize, k: usize, mul: usize) -> Vec<i8> {

@@ -8,6 +8,7 @@
 #include "cp_state.h"
 #include "cp_util.h"
 #include "cp_worker.h"
+#include "cp_api.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -19,12 +20,13 @@ void cp_mine_init_host_buffers(void)
 {
     size_t szAp = (size_t)g_m_active * K_DIM;
     size_t szBpT = (size_t)g_n_active * K_DIM;
-    /* Zero once at launch: OpenCL/oneDNN/wgpu zero-B keep B^T as committed zeros; CPU sparse A
-     * pokes assume the rest of A stays in [-64, 63]. Do not re-zero per job/attempt.
+    /* Zero once at launch: OpenCL/oneDNN/wgpu zero-B keep B^T as committed zeros; the CPU's
+     * one-row and Hexagon's per-column A writes assume the rest of A stays in [-64, 63].
+     * Do not re-zero per job/attempt.
      * Share-witness backends prove from device sub-roots and need neither buffer; CPU proves
      * its all-zero B^T without one. */
     if (!cp_worker_supports_share_witness()) {
-        h_Ap_global = (int8_t *)calloc(1, szAp);
+        h_Ap_global = cp_worker_alloc_host_signal_a(szAp);
         if (!h_Ap_global) {
             fprintf(stderr, "OOM host matrices\n");
             exit(1);
@@ -53,7 +55,7 @@ void cp_mine_free_host_buffers(void)
         cp_share_queue_destroy(g_share_queue);
         g_share_queue = NULL;
     }
-    free(h_Ap_global);
+    cp_worker_free_host_signal_a(h_Ap_global);
     free(h_BpT_global);
     h_Ap_global = NULL;
     h_BpT_global = NULL;
@@ -109,8 +111,9 @@ int cp_mine_job(const uint8_t *header, int hlen, const char *job_id, const char 
     uint64_t attempts = 0;
     uint64_t tiles_scanned_total = 0;
     uint64_t tiles_at_prev_share = 0;
-    double last_report = 0.0;
     double t_prev_share = 0.0;
+    /* Start of the first attempt: the progress line's rate leaves out the job setup. */
+    double t_attempts0 = 0.0;
 
     /* These are assigned inside the scope below so that early goto job_done
      * does not cross initializations (GCC 15 C++17 strictness). */
@@ -121,15 +124,6 @@ int cp_mine_job(const uint8_t *header, int hlen, const char *job_id, const char 
     int share_witness = 0;
 
     {
-        FILE *hf = fopen(hdr_path, "wb");
-        if (!hf) {
-            perror("header tmp");
-            rc = CP_JOB_NONE;
-            goto job_done;
-        }
-        fwrite(header, 1, (size_t)hlen, hf);
-        fclose(hf);
-
         host_matrices = (g_cpu_matrix_gen || cp_worker_prefers_host_matrices()) &&
                         !cp_worker_worker_handles_matrix_prep();
         if (host_matrices) {
@@ -137,7 +131,7 @@ int cp_mine_job(const uint8_t *header, int hlen, const char *job_id, const char 
             h_B_scan = (int8_t *)malloc(szBpT);
             if (!h_A_scan || !h_B_scan) {
                 fprintf(stderr, "OOM scan buffers\n");
-                rc = CP_JOB_CANCELLED;
+                rc = CP_JOB_ERROR;
                 goto job_done;
             }
         }
@@ -147,13 +141,13 @@ int cp_mine_job(const uint8_t *header, int hlen, const char *job_id, const char 
         tiles_per_attempt = cp_pp_num_row_parts(g_m_active, cp_worker_uses_contiguous_tiles()) *
                             cp_pp_num_col_parts(g_n_active, cp_worker_uses_contiguous_tiles());
         cp_fee_set_tiles_per_matrix((uint64_t)tiles_per_attempt);
-        last_report = cp_now_sec();
         t_prev_share = t0;
         tiles_at_prev_share = 0;
 
         if (g_share_queue) {
-            const CpShareJobCtx share_ctx = {sock, msg_id, g_m_active, g_n_active, cert_version,
-                                             hdr_path, proof_path};
+            /* the proof covers the committed A, which may have a dummy row past the scanned ones */
+            const CpShareJobCtx share_ctx = {sock, msg_id, cp_worker_proof_rows(g_m_active),
+                                             g_n_active, cert_version, hdr_path, proof_path};
             cp_share_queue_begin_job(g_share_queue, &share_ctx, job_key);
         }
 
@@ -171,9 +165,10 @@ int cp_mine_job(const uint8_t *header, int hlen, const char *job_id, const char 
         share_witness = cp_worker_supports_share_witness() && !host_matrices;
     }
 
+    t_attempts0 = cp_now_sec();
     for (;;) {
         if (cp_job_should_cancel()) {
-            printf("[plain] job cancelled\n");
+            printf("[pearl] job cancelled\n");
             fflush(stdout);
             rc = CP_JOB_CANCELLED;
             goto job_done;
@@ -194,7 +189,7 @@ int cp_mine_job(const uint8_t *header, int hlen, const char *job_id, const char 
             fflush(stdout);
         }
         if (g_max_nonce > 0 && nonce >= (uint64_t)g_max_nonce) {
-            printf("[plain] stopped after max_nonce=%d\n", g_max_nonce);
+            printf("[pearl] stopped after max_nonce=%d\n", g_max_nonce);
             fflush(stdout);
             rc = CP_JOB_NONE;
             goto job_done;
@@ -207,22 +202,26 @@ int cp_mine_job(const uint8_t *header, int hlen, const char *job_id, const char 
             cp_share_queue_reclaim_matrices(g_share_queue, &h_Ap_global,
                                            handoff_bt ? &h_BpT_global : NULL);
             if (!h_Ap_global || (handoff_bt && !h_BpT_global)) {
-                fprintf(stderr, "[plain] host matrix buffers missing after reclaim\n");
-                rc = CP_JOB_NONE;
+                fprintf(stderr, "[pearl] host matrix buffers missing after reclaim\n");
+                rc = CP_JOB_ERROR;
                 goto job_done;
             }
         }
 
         ab_len = pearl_effective_seed(header, hlen, nonce, ab_seed, (int)sizeof(ab_seed));
         if (ab_len < 0) {
-            fprintf(stderr, "[plain] effective_seed failed nonce=%llu\n",
+            fprintf(stderr, "[pearl] effective_seed failed nonce=%llu\n",
                     (unsigned long long)nonce);
-            rc = CP_JOB_NONE;
+            rc = CP_JOB_ERROR;
             goto job_done;
         }
 
+        /* The matrix generation mode is the same for every attempt: log it once. */
+        static bool gen_logged = false;
+        const bool log_gen = !gen_logged;
+        gen_logged = true;
         if (host_matrices) {
-            if (nonce < 3 || nonce % 16 == 0) {
+            if (log_gen) {
                 printf("[gen] nonce=%llu: host A/B + noise (%s)...\n",
                        (unsigned long long)nonce, cp_worker_backend_name());
                 fflush(stdout);
@@ -230,7 +229,7 @@ int cp_mine_job(const uint8_t *header, int hlen, const char *job_id, const char 
 
             if (pearl_generate_ab(ab_seed, ab_len, g_m_active, g_n_active, K_DIM, h_Ap_global,
                                   h_BpT_global) != 0) {
-                printf("[plain] job cancelled during A,B generation\n");
+                printf("[pearl] job cancelled during A,B generation\n");
                 fflush(stdout);
                 rc = CP_JOB_CANCELLED;
                 goto job_done;
@@ -242,16 +241,17 @@ int cp_mine_job(const uint8_t *header, int hlen, const char *job_id, const char 
             if (pearl_build_noisy_matrices(g_m_active, g_n_active, K_DIM, R_RANK, b_seed, a_key,
                                            h_Ap_global, h_BpT_global, h_A_scan, h_B_scan) != 0) {
                 if (cp_job_should_cancel()) {
-                    printf("[plain] job cancelled during noise fusion\n");
+                    printf("[pearl] job cancelled during noise fusion\n");
                     fflush(stdout);
                     rc = CP_JOB_CANCELLED;
                 } else {
                     printf("[gen] noisy matrix build failed\n");
                     fflush(stdout);
+                    rc = CP_JOB_ERROR;
                 }
                 goto job_done;
             }
-        } else if (nonce < 3 || nonce % 16 == 0) {
+        } else if (log_gen) {
             if (cp_worker_worker_handles_matrix_prep()) {
                 printf("[gen] nonce=%llu: zero-B random A + A-noise (%s)...\n",
                        (unsigned long long)nonce, cp_worker_backend_name());
@@ -271,16 +271,17 @@ int cp_mine_job(const uint8_t *header, int hlen, const char *job_id, const char 
                                        host_matrices ? h_B_scan : NULL, host_matrices ? a_key : NULL,
                                        h_Ap_global, h_BpT_global, &t_rows, &t_cols, &scan_tiles);
         tiles_scanned_total += scan_tiles;
+        cp_api_add_work((double)scan_tiles * cp_pp_macs_per_hash_tile());
         attempts++;
 
         if (found < 0) {
             if (cp_job_should_cancel()) {
-                printf("[plain] job cancelled during %s scan\n", cp_worker_backend_name());
+                printf("[pearl] job cancelled during %s scan\n", cp_worker_backend_name());
                 rc = CP_JOB_CANCELLED;
             } else {
-                fprintf(stderr, "[plain] %s mine_attempt failed (rc=%d)\n",
+                fprintf(stderr, "[pearl] %s mine_attempt failed (rc=%d)\n",
                         cp_worker_backend_name(), found);
-                rc = CP_JOB_NONE;
+                rc = CP_JOB_ERROR;
             }
             fflush(stdout);
             cp_fee_note_tiles(scan_tiles);
@@ -288,20 +289,17 @@ int cp_mine_job(const uint8_t *header, int hlen, const char *job_id, const char 
         }
 
         if (found == 0) {
-            double now = cp_now_sec();
-            if (now - last_report >= (g_mock ? 2.0 : 10.0)) {
-                double sec = now - t0;
+            if (attempts % 5 == 0) {
+                double sec = cp_now_sec() - t_attempts0;
                 if (sec < 1e-3) {
                     sec = 1e-3;
                 }
                 char mac_buf[32];
                 cp_pp_fmt_mac_rate(cp_pp_mac_rate_from_tiles(tiles_scanned_total, sec), mac_buf,
                                    sizeof(mac_buf));
-                printf("[plain] nonce=%llu attempts=%llu (%.2f/s) %s no share yet\n",
-                       (unsigned long long)nonce, (unsigned long long)attempts,
-                       (double)attempts / sec, mac_buf);
+                printf("[pearl] attempts=%llu (%.2f/s) %s (cumulative avg, prep included)\n",
+                       (unsigned long long)attempts, (double)attempts / sec, mac_buf);
                 fflush(stdout);
-                last_report = now;
             }
             /* Matrix finished with no hit — update fee debt after completion logs. */
             cp_fee_note_tiles(scan_tiles);
@@ -310,12 +308,12 @@ int cp_mine_job(const uint8_t *header, int hlen, const char *job_id, const char 
         }
 
         /* Hit: log on the mining thread before fee accounting / proof enqueue. */
-        printf("[plain] %s hit nonce=%llu t_rows=%d t_cols=%d - building proof (async)...\n",
+        printf("[pearl] %s hit nonce=%llu t_rows=%d t_cols=%d - building proof (async)...\n",
                cp_worker_backend_name(), (unsigned long long)nonce, t_rows, t_cols);
         fflush(stdout);
 
         if (cp_job_should_cancel()) {
-            printf("[plain] job cancelled after %s hit (stale)\n", cp_worker_backend_name());
+            printf("[pearl] job cancelled after %s hit (stale)\n", cp_worker_backend_name());
             fflush(stdout);
             cp_fee_note_tiles(scan_tiles);
             rc = CP_JOB_CANCELLED;
@@ -323,10 +321,10 @@ int cp_mine_job(const uint8_t *header, int hlen, const char *job_id, const char 
         }
 
         if (!g_share_queue) {
-            fprintf(stderr, "[plain] share queue unavailable\n");
+            fprintf(stderr, "[pearl] share queue unavailable\n");
             cp_fee_note_tiles(scan_tiles);
-            nonce++;
-            continue;
+            rc = CP_JOB_ERROR;
+            goto job_done;
         }
 
         {
@@ -341,18 +339,21 @@ int cp_mine_job(const uint8_t *header, int hlen, const char *job_id, const char 
                 CpShareWitness *witness = NULL;
                 if (cp_worker_fetch_share_witness(t_rows, t_cols, cp_worker_proof_tile_layout(),
                                                   &witness) != 0) {
-                    fprintf(stderr, "[plain] failed to fetch share witness nonce=%llu\n",
+                    fprintf(stderr, "[pearl] failed to fetch share witness nonce=%llu\n",
                             (unsigned long long)nonce);
                     cp_fee_note_tiles(scan_tiles);
-                    nonce++;
-                    continue;
+                    rc = CP_JOB_ERROR;
+                    goto job_done;
                 }
                 const CpShareHit hit = {nonce, t_rows, t_cols, tiles_since_prev, interval_sec, 0};
                 if (cp_share_queue_enqueue_witness(g_share_queue, &hit, header, hlen, job_id,
                                                    target_hex, &witness) != 0) {
                     cp_share_witness_free(witness);
-                    fprintf(stderr, "[plain] failed to enqueue share nonce=%llu\n",
+                    fprintf(stderr, "[pearl] failed to enqueue share nonce=%llu\n",
                             (unsigned long long)nonce);
+                    cp_fee_note_tiles(scan_tiles);
+                    rc = CP_JOB_ERROR;
+                    goto job_done;
                 } else {
                     tiles_at_prev_share = tiles_scanned_total;
                     t_prev_share = now_hit;
@@ -375,19 +376,19 @@ int cp_mine_job(const uint8_t *header, int hlen, const char *job_id, const char 
                                                handoff_bt ? &h_BpT_global : NULL);
             }
             if (!h_Ap_global || (handoff_bt && !h_BpT_global)) {
-                fprintf(stderr, "[plain] host matrix buffers missing before proof handoff\n");
+                fprintf(stderr, "[pearl] host matrix buffers missing before proof handoff\n");
                 cp_fee_note_tiles(scan_tiles);
-                nonce++;
-                continue;
+                rc = CP_JOB_ERROR;
+                goto job_done;
             }
             if (defer_host_reclaim) {
                 if (cp_worker_fetch_share_signals(
                             h_Ap_global, handoff_bt ? h_BpT_global : NULL) != 0) {
-                    fprintf(stderr, "[plain] failed to fetch signal matrices nonce=%llu\n",
+                    fprintf(stderr, "[pearl] failed to fetch signal matrices nonce=%llu\n",
                             (unsigned long long)nonce);
                     cp_fee_note_tiles(scan_tiles);
-                    nonce++;
-                    continue;
+                    rc = CP_JOB_ERROR;
+                    goto job_done;
                 }
             }
             const CpShareHit hit = {nonce,
@@ -398,8 +399,11 @@ int cp_mine_job(const uint8_t *header, int hlen, const char *job_id, const char 
                                     handoff_bt};
             if (cp_share_queue_enqueue_hit(g_share_queue, &hit, header, hlen, job_id, target_hex,
                                            &h_Ap_global, szAp, &h_BpT_global, szBpT) != 0) {
-                fprintf(stderr, "[plain] failed to enqueue share nonce=%llu\n",
+                fprintf(stderr, "[pearl] failed to enqueue share nonce=%llu\n",
                         (unsigned long long)nonce);
+                cp_fee_note_tiles(scan_tiles);
+                rc = CP_JOB_ERROR;
+                goto job_done;
             } else {
                 tiles_at_prev_share = tiles_scanned_total;
                 t_prev_share = now_hit;
@@ -425,9 +429,70 @@ job_done:
     }
     free(h_A_scan);
     free(h_B_scan);
+    /* A failure caused by the cancellation itself is not a backend error. */
+    if (cp_job_should_cancel() && rc != CP_JOB_FEE_SWITCH) rc = CP_JOB_CANCELLED;
     cp_job_mine_end();
     if (cp_pool_conn_lost()) {
         return CP_JOB_CANCELLED;
     }
     return rc;
+}
+
+int cp_mine_mock(void)
+{
+    /* Fixed legal stratum-style job id + deterministic 76-byte incomplete header. */
+    static const char k_mock_job_id[] = "00000000-0000-4000-8000-000000000001";
+    uint8_t header[INCOMPLETE_HEADER_BYTES];
+    memset(header, 0, sizeof(header));
+    /* Minimal non-zero fields so the blob is not all-zero (version + tag). */
+    header[0] = 0x01;
+    header[1] = 0x00;
+    header[2] = 0x00;
+    header[3] = 0x00;
+    memcpy(header + 4, "CPMOCK", 6);
+    header[10] = 0x01; /* mock revision */
+
+    /* Mock difficulty → pool target (same path as mining.set_difficulty). */
+    const double mock_diff = cp_resolve_mock_diff(0);
+    uint32_t tgt[8];
+    cp_mock_target_from_difficulty(mock_diff, tgt);
+    char target_hex[65];
+    cp_le_words_to_be_target_hex(tgt, target_hex);
+
+    printf("[mock] job_id=%s (offline, no pool)\n", k_mock_job_id);
+    printf("[mock] difficulty=%.1f target=%.16s... cert_version=%u%s\n",
+           mock_diff, target_hex, (unsigned)g_cert_version,
+           g_cert_version_forced ? " (forced)" : "");
+    printf("[mock] mining until first share + zk-pow verify...\n");
+    fflush(stdout);
+
+    const int rc = cp_mine_job(header, INCOMPLETE_HEADER_BYTES, k_mock_job_id, target_hex, tgt,
+                               g_cert_version, -1, NULL);
+    const int outcome = cp_mine_last_share_outcome();
+    cp_mine_free_host_buffers();
+    cp_worker_shutdown();
+
+    if(rc == CP_JOB_CANCELLED){
+        fprintf(stderr, "[mock] cancelled before share\n");
+        return 1;
+    }
+    if(rc == CP_JOB_ERROR){
+        fprintf(stderr, "[mock] FAIL: backend or resource failure\n");
+        return 1;
+    }
+    if(outcome == CP_SHARE_OUTCOME_OK){
+        printf("[mock] PASS: first share built and verified\n");
+        fflush(stdout);
+        return 0;
+    }
+    if(outcome == CP_SHARE_OUTCOME_NONE){
+        fprintf(stderr, "[mock] FAIL: no share produced\n");
+    } else if(outcome == CP_SHARE_OUTCOME_VERIFY_FAIL){
+        fprintf(stderr, "[mock] FAIL: share verify failed\n");
+    } else if(outcome == CP_SHARE_OUTCOME_PROOF_FAIL){
+        fprintf(stderr, "[mock] FAIL: proof build failed\n");
+    } else {
+        fprintf(stderr, "[mock] FAIL: share outcome=%d\n", outcome);
+    }
+    return 1;
 }
