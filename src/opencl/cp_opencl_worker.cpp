@@ -10,12 +10,22 @@
 #include "case33_gemm_ocl.hpp"
 #include "case32_layout.hpp"
 #include "opencl_context.hpp"
+#include "cp_api.h"
 
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <string>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
+#endif
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -31,6 +41,11 @@ struct ZeroBCache {
     int salted = 0;
     uint8_t b_noise_seed[32]{};
     std::vector<int8_t> B_noisy;
+    /* Constant-64 mode (g_gemm.const64()): B is all 64, so the share witness carries B^T's sub-roots and
+       root (blocks synthesized); the committed A has m_proof = m + 1 rows. */
+    int m_proof = 0;
+    uint8_t bt_root[32]{};
+    std::vector<uint8_t> bt_subroots;
 } g_zero_b;
 
 static Case33GemmOcl g_gemm;
@@ -46,8 +61,9 @@ static int g_hash_tile_mr = 8;
 static int g_hash_tile_w = 8;
 static int g_issue_mode = 0; /* 0=auto, 1=broadcast/cpm, 2=packed */
 static int g_dot_policy = 0; /* matches Case32OclDotPolicy */
-static int g_cpm_int = 0;
+static int g_cpm_type = 0; /* Case32OclCpmType */
 static int g_use_lds = 0;
+static int g_double_buffer = 0;
 
 namespace {
 
@@ -124,9 +140,43 @@ static int zero_b_prepare_job_gpu(const uint8_t job_key[32], int m, int n) {
     g_zero_b.n = n;
     g_zero_b.use_cpu_prep = 0;
     g_zero_b.B_noisy.clear();
+    g_zero_b.m_proof = m;
+    g_zero_b.bt_subroots.clear();
 
-    pearl_b_noise_seed_from_bt(job_key, NULL, n, K_DIM, g_zero_b.salted,
-                               g_zero_b.b_noise_seed);
+    if (g_gemm.const64()) {
+        /* B committed as the all-64 matrix (hashed on the GPU), noisy B = 64 + noise. */
+        if (!g_gemm.prepare_job_gpu_const64(m, n, K_DIM, job_key, g_zero_b.salted,
+                                            g_zero_b.b_noise_seed, g_zero_b.bt_root,
+                                            &g_zero_b.bt_subroots)) {
+            g_zero_b.ready = 0;
+            fprintf(stderr, "[ocl] prepare_job_gpu (constant-64) failed\n");
+            return -2;
+        }
+        g_zero_b.m_proof = m + 1;
+        g_zero_b.ready = 1;
+        return 0;
+    }
+
+    /* The keyed digest of the all-zero B^T on the GPU (~2 ms on an R9700 vs 0.78 s on the
+       CPU per job); CP_OCL_ZERO_B_CHECK=1 compares it with the CPU path. */
+    uint8_t hash_b[32];
+    if (g_gemm.zero_b_digest_gpu(n, K_DIM, job_key, hash_b)) {
+        pearl_b_noise_seed_from_root(job_key, hash_b, n, g_zero_b.salted, g_zero_b.b_noise_seed);
+        const char *chk = getenv("CP_OCL_ZERO_B_CHECK");
+        if (chk && chk[0] && chk[0] != '0') {
+            uint8_t ref[32];
+            pearl_b_noise_seed_from_bt(job_key, NULL, n, K_DIM, g_zero_b.salted, ref);
+            const bool same = memcmp(ref, g_zero_b.b_noise_seed, 32) == 0;
+            printf("[ocl] zero-B GPU digest %s the CPU path\n", same ? "matches" : "DIFFERS FROM");
+            fflush(stdout);
+            if (!same) {
+                memcpy(g_zero_b.b_noise_seed, ref, 32);
+            }
+        }
+    } else {
+        pearl_b_noise_seed_from_bt(job_key, NULL, n, K_DIM, g_zero_b.salted,
+                                   g_zero_b.b_noise_seed);
+    }
     if (!g_gemm.prepare_job_gpu(m, n, K_DIM, g_zero_b.b_noise_seed)) {
         g_zero_b.ready = 0;
         fprintf(stderr, "[ocl] prepare_job_gpu failed\n");
@@ -217,6 +267,8 @@ static int zero_b_prepare_attempt_gpu(const uint8_t *ab_seed, int ab_seed_len,
 
 extern "C" int cp_opencl_worker_handles_matrix_prep(void) { return 1; }
 
+extern "C" int cp_opencl_worker_is_ready(void) { return g_context_ready; }
+
 extern "C" void cp_opencl_worker_set_macro_batch(int batch) {
     if (batch < 1) {
         batch = 1;
@@ -276,12 +328,16 @@ extern "C" void cp_opencl_worker_set_dot_policy(int policy) {
     g_dot_policy = policy;
 }
 
-extern "C" void cp_opencl_worker_set_cpm_int(int on) {
-    g_cpm_int = on ? 1 : 0;
+extern "C" void cp_opencl_worker_set_cpm_type(int type) {
+    g_cpm_type = (type >= 0 && type <= 3) ? type : 0;
 }
 
 extern "C" void cp_opencl_worker_set_use_lds(int on) {
     g_use_lds = on ? 1 : 0;
+}
+
+extern "C" void cp_opencl_worker_set_double_buffer(int on) {
+    g_double_buffer = on ? 1 : 0;
 }
 
 extern "C" void cp_opencl_configure_tile(int device_index, int platform_filter) {
@@ -359,6 +415,43 @@ extern "C" int cp_opencl_worker_list_devices(void) {
     return OpenClContext::list_devices(g_platform_filter);
 }
 
+/* One miner per OpenCL device. Two processes scanning the same GPU only split it and
+   can run a 4 GB card out of memory (easy to do by opening a start script twice). The
+   lock is per session (Windows Local\\ mutex) or per machine (/tmp flock) and goes
+   away with the process. CP_ALLOW_SHARED_GPU=1 skips it. */
+static bool ocl_lock_device(int platform_filter, int device_index) {
+    static bool held = false;
+    const char *allow = std::getenv("CP_ALLOW_SHARED_GPU");
+    if (held || (allow && allow[0] && std::atoi(allow) != 0)) {
+        return true;
+    }
+    const std::string tag = "cppminer-ocl-p" + std::to_string(platform_filter) + "-d" +
+                            std::to_string(device_index);
+#ifdef _WIN32
+    const std::string name = "Local\\" + tag;
+    HANDLE h = CreateMutexA(nullptr, TRUE, name.c_str());
+    if (h && GetLastError() == ERROR_ALREADY_EXISTS) {
+        CloseHandle(h);
+        return false;
+    }
+    /* Keep the handle open for the life of the process. */
+    held = true;
+    return true;
+#else
+    const std::string path = "/tmp/" + tag + ".lock";
+    const int fd = open(path.c_str(), O_CREAT | O_RDWR, 0666);
+    if (fd < 0) {
+        return true;
+    }
+    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        close(fd);
+        return false;
+    }
+    held = true; /* fd stays open, the lock lives as long as the process */
+    return true;
+#endif
+}
+
 extern "C" void cp_opencl_worker_init(int *devices, int ndev) {
     if (devices && ndev > 0) {
         g_device_index = devices[0];
@@ -371,13 +464,28 @@ extern "C" void cp_opencl_worker_init(int *devices, int ndev) {
         g_device_index = 0;
     }
 
+    if (!ocl_lock_device(g_platform_filter, g_device_index)) {
+        fprintf(stderr,
+                "[ocl] another cppminer is already mining on OpenCL device %d; close it "
+                "first (CP_ALLOW_SHARED_GPU=1 to allow two)\n",
+                g_device_index);
+        g_context_ready = 0;
+        return;
+    }
+
     const std::string kernel_path = cp_ocl_resolve_kernel_path();
     g_gemm.set_macro_batch(g_macro_batch);
     g_gemm.set_issue_mode(g_issue_mode);
     g_gemm.set_dot_policy(static_cast<Case32OclDotPolicy>(g_dot_policy));
-    g_gemm.set_cpm_int(g_cpm_int);
+    g_gemm.set_cpm_type(static_cast<Case32OclCpmType>(g_cpm_type));
     g_gemm.set_use_lds(g_use_lds);
+    g_gemm.set_double_buffer(g_double_buffer);
     cp_opencl_configure_tile(g_device_index, g_platform_filter);
+    /* CP_OCL_CONST64=0: zero B and row pokes of the scanned A (the pre-2026-11-15 operands). */
+    {
+        const char *c = getenv("CP_OCL_CONST64");
+        g_gemm.set_const64(!(c && c[0] == '0'));
+    }
     if (!g_gemm.init_context(kernel_path.c_str(), g_device_index, g_platform_filter,
                              !g_cpu_matrix_gen)) {
         fprintf(stderr, "[ocl] OpenCL init failed (kernel=%s)\n", kernel_path.c_str());
@@ -386,6 +494,7 @@ extern "C" void cp_opencl_worker_init(int *devices, int ndev) {
     }
 
     g_context_ready = 1;
+    cp_api_add_device(g_gemm.device_name(), g_gemm.pci_bus_id().c_str());
     printf("[ocl] device[%d]: %s (%s)\n", g_gemm.device_index(), g_gemm.device_name(),
            g_gemm.discrete_gpu() ? "discrete GPU" : "integrated GPU/CPU");
     printf("[ocl] platform: %s\n", g_gemm.platform_name());
@@ -398,24 +507,31 @@ extern "C" void cp_opencl_worker_init(int *devices, int ndev) {
                "dot_acc_sat may not beat cpm. Try --backend onednn for Intel GPU perf.\n");
     }
     if (g_issue_mode == 1) {
-        printf("[ocl] issue: broadcast/cpm %s (--ocl-issue broadcast%s)\n",
-               g_cpm_int ? "int" : "float",
-               g_cpm_int ? ", --ocl-cpm-type int" : "");
+        printf("[ocl] issue: broadcast (--ocl-issue broadcast)\n");
     } else if (g_issue_mode == 2) {
         printf("[ocl] issue: packed (--ocl-issue packed)\n");
-        if (g_cpm_int) {
-            fprintf(stderr,
-                    "[ocl] warning: --ocl-cpm-type int ignored without cpm/broadcast issue\n");
-        }
-    } else if (g_cpm_int) {
-        printf("[ocl] cpm tile: int8 lanes, int32 acc (--ocl-cpm-type int)\n");
+    }
+    if (g_gemm.cpm_type_used()) {
+        printf("[ocl] cpm type: %s (%s)\n", g_gemm.cpm_type_name(),
+               g_cpm_type == 0 ? "auto" : "--ocl-cpm-type");
+    } else if (g_cpm_type != 0) {
+        fprintf(stderr,
+                "[ocl] warning: --ocl-cpm-type ignored: %s\n",
+                g_issue_mode == 2 ? "--ocl-issue packed uses per-element dot4"
+                                  : "an int8 dot backend is in use (scalar nest not built)");
     }
     printf("[ocl] LDS staging: %s (--ocl-lds %s)\n", g_use_lds ? "on" : "off",
            g_use_lds ? "on" : "off");
+    printf("[ocl] register double buffer: %s (--ocl-double-buff %s)%s\n",
+           g_double_buffer ? "on" : "off", g_double_buffer ? "on" : "off",
+           g_double_buffer && g_use_lds ? "; not used with --ocl-lds on" : "");
     printf("[ocl] macro batch: %d blocks (%d hash tiles/launch)\n", g_gemm.macro_batch(),
            g_gemm.macro_batch() * case32::hash_tiles_per_macro());
     if (g_cpu_matrix_gen) {
         printf("[ocl] host matrix prep (--cpu-gen)\n");
+    } else if (g_gemm.const64()) {
+        printf("[ocl] constant-64 operands (signal A and B = 64, one dummy row of A outside the GEMM, "
+               "no signal A buffer; u8 dot where the instruction has a sign mode)\n");
     } else {
         printf("[ocl] zero-B GPU prep (default); --cpu-gen for host prep (~1 GiB VRAM)\n");
     }
@@ -436,13 +552,19 @@ extern "C" void cp_opencl_worker_begin_job(const uint8_t job_key[32], int m, int
     g_zero_b.ready = 0;
     g_zero_b.salted = (cert_version >= 3) ? 1 : 0;
     const int cpu_prep = g_cpu_matrix_gen;
+    const double job_t0 = cp_now_sec();
     if (zero_b_prepare_job(job_key, m, n, cpu_prep) == 0) {
-        if (cpu_prep) {
+        const double job_ms = (cp_now_sec() - job_t0) * 1e3;
+        if (!cpu_prep && g_gemm.const64()) {
+            printf("[ocl] constant-64: GPU noise + fused prepack, B on device (salted=%d), committed A "
+                   "%dx%d = %d scanned rows + 1 dummy row; job prep %.1f ms\n",
+                   g_zero_b.salted, g_zero_b.m_proof, K_DIM, m, job_ms);
+        } else if (cpu_prep) {
             printf("[ocl] zero-B: host noise + prepack, B cached on device (salted=%d)\n",
                    g_zero_b.salted);
         } else {
-            printf("[ocl] zero-B: GPU noise + fused prepack, B on device (salted=%d)\n",
-                   g_zero_b.salted);
+            printf("[ocl] zero-B: GPU noise + fused prepack, B on device (salted=%d); job prep %.1f ms\n",
+                   g_zero_b.salted, job_ms);
         }
         fflush(stdout);
     }
@@ -492,7 +614,7 @@ extern "C" int cp_opencl_worker_mine_attempt(
             prep_rc = zero_b_prepare_attempt_gpu(ab_seed, ab_seed_len, job_key, m, n, a_key_local);
         }
         if (prep_rc != 0) {
-            return cp_job_should_cancel() ? -1 : 0;
+            return -1;
         }
         scan_key = a_key_local;
     }
@@ -514,10 +636,15 @@ extern "C" int cp_opencl_worker_mine_attempt(
     const double prep_sec = cp_now_sec() - attempt_t0;
     const double scan_t0 = cp_now_sec();
 
-    printf("[ocl] plain_proof scan %dx%d hash tiles, difficulty scaled by %llu\n", row_parts,
-           col_parts, (unsigned long long)cp_jackpot_scale_factor());
-    printf("[ocl] GEMM %s\n", g_gemm.backend());
-    fflush(stdout);
+    /* The scan setup is the same for every attempt: log it once. */
+    static bool scan_logged = false;
+    if (!scan_logged) {
+        scan_logged = true;
+        printf("[ocl] plain_proof scan %dx%d hash tiles, difficulty scaled by %llu\n", row_parts,
+               col_parts, (unsigned long long)cp_jackpot_scale_factor());
+        printf("[ocl] GEMM %s\n", g_gemm.backend());
+        fflush(stdout);
+    }
 
     std::atomic<uint64_t> tiles{0};
     std::atomic<bool> scan_done{false};
@@ -625,9 +752,17 @@ extern "C" int cp_opencl_worker_mine_attempt(
     return 0;
 }
 
+extern "C" int cp_opencl_worker_proof_rows(int m) {
+    return (g_context_ready && g_gemm.const64()) ? m + 1 : m;
+}
+
 extern "C" int cp_opencl_worker_fetch_share_signals(int8_t *h_A_sig, int8_t *h_Bt_sig) {
     (void)h_Bt_sig;
     if (!h_A_sig) {
+        return -1;
+    }
+    if (g_gemm.const64()) {
+        fprintf(stderr, "[ocl] constant-64 mode has no signal A buffer (shares use the witness)\n");
         return -1;
     }
     if (!g_gemm.read_A_sig(h_A_sig)) {
@@ -648,7 +783,7 @@ extern "C" int cp_opencl_worker_fetch_share_witness(int t_rows, int t_cols, int 
     if (!g_zero_b.ready || g_zero_b.use_cpu_prep || num_subroots < 0) {
         return -1;
     }
-    const int m = g_zero_b.m;
+    const int m = g_zero_b.m_proof > 0 ? g_zero_b.m_proof : g_zero_b.m;
 
     CpShareWitness *w = static_cast<CpShareWitness *>(calloc(1, sizeof(CpShareWitness)));
     if (!w) {
@@ -677,7 +812,41 @@ extern "C" int cp_opencl_worker_fetch_share_witness(int t_rows, int t_cols, int 
         cp_share_witness_free(w);
         return -1;
     }
-    /* B^T is all-zero: bt_subroots stays NULL and the proof uses host-cached zero sub-roots. */
+    if (g_gemm.const64()) {
+        /* B^T is all 64: sub-roots and root from the per-job GPU commitment, the blocks covering the
+           tile's columns synthesized (64 up to n * K, zero padding after). */
+        const int n = g_zero_b.n;
+        const int nbt = cp_proof_witness_blocks(tile_layout, 1, t_cols, n, K_DIM, w->bt_block_idx,
+                                                CP_WITNESS_MAX_BLOCKS);
+        const size_t nsub = g_zero_b.bt_subroots.size() / 32;
+        if (nbt <= 0 || nsub == 0) {
+            fprintf(stderr, "[ocl] share witness: no B^T blocks for t_cols=%d layout=%d\n", t_cols,
+                    tile_layout);
+            cp_share_witness_free(w);
+            return -1;
+        }
+        w->bt_num_blocks = static_cast<size_t>(nbt);
+        w->bt_blocks = static_cast<uint8_t *>(malloc(static_cast<size_t>(nbt) * CP_WITNESS_BLOCK_BYTES));
+        w->bt_subroots = static_cast<uint8_t *>(malloc(nsub * 32));
+        if (!w->bt_blocks || !w->bt_subroots) {
+            cp_share_witness_free(w);
+            return -1;
+        }
+        const size_t raw_bt = static_cast<size_t>(n) * static_cast<size_t>(K_DIM);
+        for (int i = 0; i < nbt; ++i) {
+            const size_t off = static_cast<size_t>(w->bt_block_idx[i]) * CP_WITNESS_BLOCK_BYTES;
+            uint8_t *dst = w->bt_blocks + static_cast<size_t>(i) * CP_WITNESS_BLOCK_BYTES;
+            const size_t fill = off >= raw_bt ? 0
+                                : (raw_bt - off < CP_WITNESS_BLOCK_BYTES ? raw_bt - off
+                                                                         : CP_WITNESS_BLOCK_BYTES);
+            memset(dst, 64, fill);
+            memset(dst + fill, 0, CP_WITNESS_BLOCK_BYTES - fill);
+        }
+        memcpy(w->bt_subroots, g_zero_b.bt_subroots.data(), nsub * 32);
+        w->bt_num_subroots = nsub;
+        memcpy(w->bt_root, g_zero_b.bt_root, 32);
+    }
+    /* Otherwise B^T is all-zero: bt_subroots stays NULL and the proof uses host-cached zero sub-roots. */
     *out = w;
     return 0;
 }

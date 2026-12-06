@@ -3,6 +3,7 @@
 #include "cp_config.h"
 #include "cp_cpu_affinity.h"
 #include "cp_jackpot.hpp"
+#include "cp_state.h"
 #include "cp_job_ctrl.h"
 #include "cp_noise.h"
 #include "cp_util.h"
@@ -17,6 +18,10 @@
 #include <mutex>
 #include <thread>
 #include <vector>
+
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 namespace {
 
@@ -36,6 +41,35 @@ static Case33GemmXor g_gemm;
 static Case33Isa g_isa_pref = Case33Isa::Auto;
 static Case33SseTile g_sse_tile = Case33SseTile::R4C8;
 static CpPrepackMode g_prepack_mode = CP_PREPACK_FUSED;
+
+/* Signal A: the buffer the incremental keyed Merkle hash was built over (each nonce rewrites one
+ * row of it) and that hash. */
+static const int8_t* g_a_sig_hashed = NULL;
+static int g_a_sig_m = 0;
+static PearlMatrixHash* g_a_hash = NULL;
+
+/* CP_CPU_PREP_ROWPOKE=0: regenerate and rehash the whole signal A every nonce instead of
+ * replacing one random row and rehashing its chunks (same scheme as the GPU backends). */
+static int prep_rowpoke_enabled(void)
+{
+    static int on = -1;
+    if(on < 0){
+        const char* v = getenv("CP_CPU_PREP_ROWPOKE");
+        on = !(v && v[0] == '0');
+    }
+    return on;
+}
+
+/* CP_CPU_PREP_CHECK=1: compare the incremental commitment with a full rehash every nonce. */
+static int prep_check_enabled(void)
+{
+    static int on = -1;
+    if(on < 0){
+        const char* v = getenv("CP_CPU_PREP_CHECK");
+        on = v && v[0] == '1';
+    }
+    return on;
+}
 
 static void apply_prepack_mode_to_gemm(void)
 {
@@ -62,9 +96,13 @@ static const char* simd_isa_label(Case33Isa isa, Case33SseTile tile)
 {
     (void)tile;
     switch(isa){
+    case Case33Isa::Avx512Vnni: return "AVX512-VNNI";
+    case Case33Isa::Avx512Bw: return "AVX512-BW";
+    case Case33Isa::AvxVnniInt8: return "AVX-VNNI-INT8";
     case Case33Isa::AvxVnni: return "AVX-VNNI";
     case Case33Isa::Avx2: return "AVX2";
     case Case33Isa::Sse: return "SSSE3";
+    case Case33Isa::I8mm: return "I8MM";
     case Case33Isa::DotProd: return "DotProd";
     case Case33Isa::Neon: return "NEON";
     case Case33Isa::Scalar: return "scalar";
@@ -107,8 +145,10 @@ static int zero_b_prepare_job(const uint8_t job_key[32], int m, int n)
 
     if(log_step) t_step = cp_now_sec();
     pearl_b_noise_seed_from_bt(job_key, NULL, n, K_DIM, g_zero_b.salted, g_zero_b.b_noise_seed);
-    if(log_step)
+    if(log_step){
         printf("[gen]   zero-B b_noise_seed done in %.1fs\n", cp_now_sec() - t_step);
+        fflush(stdout);
+    }
 
     if(g_prepack_mode == CP_PREPACK_FUSED){
         if(!g_gemm.prepare_job_b(m, n, K_DIM, &g_zero_b.B_noisy, NULL,
@@ -131,8 +171,10 @@ static int zero_b_prepare_job(const uint8_t job_key[32], int m, int n)
         }
     }
 
-    if(log_step)
+    if(log_step){
         printf("[gen]   zero-B job setup done in %.1fs\n", cp_now_sec() - t0);
+        fflush(stdout);
+    }
 
     g_zero_b.ready = 1;
     return 0;
@@ -166,13 +208,61 @@ static int zero_b_prepare_attempt(
         return -2;
     }
 
-    /* ~K_DIM writes: random row + value per column; rest of A left as-is. */
-    if(pearl_perturb_random_a_one_per_col(a_rng, (int)sizeof(a_rng), m, K_DIM,
-                                          h_A_sig) != 0)
+    /* Only one random row changes per nonce: the values the full generator gives that row for
+     * this nonce's seed. The rest keeps earlier nonces' rows (zero from launch until written). */
+    const int log_step = (m >= 65536) ? 1 : 0;
+    const double t_sig = cp_now_sec();
+    const int rowpoke = prep_rowpoke_enabled();
+    const int incremental = rowpoke && g_a_sig_hashed == h_A_sig && g_a_sig_m == m;
+    int row = -1;
+    g_a_sig_hashed = NULL;
+    if(rowpoke ? pearl_fill_random_a_row(a_rng, (int)sizeof(a_rng), m, K_DIM, h_A_sig, &row) != 0
+               : pearl_generate_random_a(a_rng, (int)sizeof(a_rng), m, K_DIM, h_A_sig) != 0)
         return -1;
+    g_a_sig_hashed = h_A_sig;
+    g_a_sig_m = m;
 
-    pearl_a_noise_seed_from_a(job_key, g_zero_b.b_noise_seed,
-                              h_A_sig, m, K_DIM, g_zero_b.salted, a_key_out);
+    /* Commitment: only the row's chunks and their tree ancestors are hashed again; the first
+     * nonce, a regenerated A, a new job key or another buffer hashes everything. */
+    if(!g_a_hash) g_a_hash = pearl_matrix_hash_create();
+    if(!incremental) pearl_matrix_hash_invalidate(g_a_hash);
+    std::vector<uint64_t> dirty;
+    if(incremental){
+        const uint64_t base = (uint64_t)row * K_DIM;
+        for(uint64_t off = 0; off < (uint64_t)K_DIM; off += 1024)
+            dirty.push_back(base + off);
+        dirty.push_back(base + K_DIM - 1);
+    }
+    uint8_t hash_a[32];
+    size_t rehashed = 0;
+    if(pearl_matrix_hash_digest(g_a_hash, h_A_sig, szA, job_key, dirty.data(), dirty.size(),
+                                hash_a, &rehashed) != 0){
+        fprintf(stderr, "[cpu] incremental hash of signal A failed; hashing it all\n");
+        pearl_matrix_hash_invalidate(g_a_hash);
+        pearl_keyed_digest_int8(h_A_sig, szA, job_key, hash_a);
+        rehashed = szA / 1024;
+    }
+    if(prep_check_enabled()){
+        uint8_t full[32];
+        pearl_keyed_digest_int8(h_A_sig, szA, job_key, full);
+        const int same = memcmp(full, hash_a, 32) == 0;
+        printf("[cpu] commitment check (row %d): incremental %s the full hash\n", row,
+               same ? "matches" : "DIFFERS FROM");
+        if(!same){
+            pearl_matrix_hash_invalidate(g_a_hash);
+            memcpy(hash_a, full, 32);
+        }
+    }
+    if(log_step){
+        if(row >= 0)
+            printf("[gen]   random A row %d + commitment (%zu chunks) %.3fs\n", row, rehashed,
+                   cp_now_sec() - t_sig);
+        else
+            printf("[gen]   random A + commitment (%zu chunks) %.1fs\n", rehashed, cp_now_sec() - t_sig);
+        fflush(stdout);
+    }
+    pearl_a_noise_seed_from_hash(g_zero_b.b_noise_seed, hash_a, (uint32_t)m, g_zero_b.salted,
+                                 a_key_out);
 
     if(g_prepack_mode == CP_PREPACK_FUSED){
         if(!g_gemm.prepare_attempt_a(&g_A_noisy, h_A_sig, a_key_out, R_RANK)){
@@ -232,8 +322,17 @@ extern "C" void cp_cpu_worker_set_inplace_prepack(int on)
 extern "C" int cp_cpu_worker_set_simd_isa(CpSimdIsa isa)
 {
     switch(isa){
+    case CP_SIMD_AVX512VNNI:
+        g_isa_pref = Case33Isa::Avx512Vnni;
+        break;
+    case CP_SIMD_AVXVNNIINT8:
+        g_isa_pref = Case33Isa::AvxVnniInt8;
+        break;
     case CP_SIMD_AVXVNNI:
         g_isa_pref = Case33Isa::AvxVnni;
+        break;
+    case CP_SIMD_AVX512BW:
+        g_isa_pref = Case33Isa::Avx512Bw;
         break;
     case CP_SIMD_AVX2:
         g_isa_pref = Case33Isa::Avx2;
@@ -249,6 +348,9 @@ extern "C" int cp_cpu_worker_set_simd_isa(CpSimdIsa isa)
         break;
     case CP_SIMD_DOTPROD:
         g_isa_pref = Case33Isa::DotProd;
+        break;
+    case CP_SIMD_I8MM:
+        g_isa_pref = Case33Isa::I8mm;
         break;
     case CP_SIMD_AUTO:
     case CP_SIMD_HYBRID: /* quantus-only split; the GEMM path has no hybrid mode */
@@ -274,10 +376,31 @@ extern "C" void cp_cpu_worker_init(void)
         fprintf(stderr, "[cpu] %s\n", g_gemm.simd_error());
         return;
     }
-    if(cp_cpu_affinity_init() == 0)
+    /* Topology first (thread count depends on it), then the team size, then the
+     * pins; the bind pass sizes the pool it pins from the team size set here. */
+    const int affinity_ok = (cp_cpu_affinity_init() == 0);
+#ifdef _OPENMP
+    {
+        /* --threads N wins; otherwise respect an explicit OMP_NUM_THREADS; else
+         * one thread per logical CPU the process may use. Threads fill physical
+         * cores first, so --threads <= cores keeps one thread per core. Measured
+         * on a Zen4 8C/16T at 8192^2: AVX2 is indifferent to SMT (~875 GMAC/s
+         * either way), AVX512-VNNI gains ~30% (1.2 -> 1.6 TMAC/s) from the second
+         * thread hiding dpbusd and load latency. If the topology is unknown keep
+         * the runtime default. */
+        int n = g_cpu_threads;
+        const char* env_threads = getenv("OMP_NUM_THREADS");
+        if(n <= 0 && !(env_threads && *env_threads))
+            n = cp_cpu_affinity_logical_cpus();
+        if(n > 0)
+            omp_set_num_threads(n);
+    }
+#endif
+    if(affinity_ok)
         cp_cpu_affinity_bind_openmp_pool();
     printf("[cpu] affinity: %s\n", cp_cpu_affinity_summary());
-    printf("[cpu] fused GEMM+XOR worker (contiguous 8x16 tiles, zero-B)\n");
+    printf("[cpu] fused GEMM+XOR worker (contiguous %dx%d hash tiles, zero-B)\n",
+           Case33GemmXor::kTileRows, Case33GemmXor::kTileCols);
     printf("[cpu] SIMD ISA: %s\n", simd_isa_label(g_gemm.isa_used(), g_gemm.sse_tile()));
     printf("[cpu] prepack mode: %s\n", prepack_mode_name(g_prepack_mode));
     fflush(stdout);
@@ -289,6 +412,9 @@ extern "C" void cp_cpu_worker_shutdown(void)
     g_zero_b.B_noisy.clear();
     g_A_noisy.clear();
     g_gemm.reset();
+    pearl_matrix_hash_free(g_a_hash);
+    g_a_hash = NULL;
+    g_a_sig_hashed = NULL;
 }
 
 extern "C" int cp_cpu_worker_mine_attempt(
@@ -322,7 +448,7 @@ extern "C" int cp_cpu_worker_mine_attempt(
         }
         if(zero_b_prepare_attempt(ab_seed, ab_seed_len, job_key, m, n,
                                   h_A_sig, a_key_local) != 0){
-            return cp_job_should_cancel() ? -1 : 0;
+            return -1;
         }
         scan_key = a_key_local;
     } else {
@@ -357,10 +483,15 @@ extern "C" int cp_cpu_worker_mine_attempt(
     const double prep_sec = cp_now_sec() - attempt_t0;
     const double scan_t0 = cp_now_sec();
 
-    printf("[cpu] plain_proof scan %dx%d hash tiles, difficulty scaled by %llu\n",
-           row_parts, col_parts, (unsigned long long)cp_jackpot_scale_factor());
-    printf("[cpu] GEMM %s\n", g_gemm.backend());
-    fflush(stdout);
+    /* The scan setup is the same for every attempt: log it once. */
+    static bool scan_logged = false;
+    if(!scan_logged){
+        scan_logged = true;
+        printf("[cpu] plain_proof scan %dx%d hash tiles, difficulty scaled by %llu\n",
+               row_parts, col_parts, (unsigned long long)cp_jackpot_scale_factor());
+        printf("[cpu] GEMM %s\n", g_gemm.backend());
+        fflush(stdout);
+    }
 
     std::atomic<int> found{0};
     std::atomic<uint64_t> tiles{0};
@@ -372,6 +503,7 @@ extern "C" int cp_cpu_worker_mine_attempt(
     constexpr auto kProgressInterval = std::chrono::seconds(2);
 
     std::thread progress_thread([&]() {
+        cp_cpu_affinity_release_thread();
         uint64_t last_tiles = 0;
         double last_report = scan_t0;
         for (;;) {
